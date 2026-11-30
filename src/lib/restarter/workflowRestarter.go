@@ -9,6 +9,18 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const (
+	pollInterval = 30 * time.Second
+	// A request is checked on every tick while it is younger than
+	// fastPollWindow, which covers a run that fails right after losing its
+	// runner. An older request belongs to a run that is still executing and is
+	// checked only on every slowPollEvery-th tick: each check is a GitHub API
+	// call, and many long runs polled every 30s would use up the App's hourly
+	// API quota.
+	fastPollWindow = 10 * time.Minute
+	slowPollEvery  = 10
+)
+
 type WorkflowRestarter struct {
 	repository repositories.RestarterRepository
 	// newGithubClient is overridable so tests can point the client at a fake
@@ -35,7 +47,6 @@ func (wr *WorkflowRestarter) RequestRestart(ctx context.Context, workflowRunId i
 // leader election): two replicas polling the same requests would both call
 // GitHub's re-run endpoint for the same run.
 func (wr *WorkflowRestarter) RunPoller(ctx context.Context) {
-	const pollInterval = 30 * time.Second
 	// Must exceed the longest expected workflow run: a job preempted early in
 	// a run can only be re-run after the whole run completes.
 	const requestTTL = 6 * time.Hour
@@ -46,18 +57,26 @@ func (wr *WorkflowRestarter) RunPoller(ctx context.Context) {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
+	// The count restarts with every leadership term, so the first tick is a
+	// slow one: otherwise terms shorter than the slow interval would never
+	// check the older requests.
+	tick := 0
 	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("Restart poller shutting down")
 			return
 		case <-ticker.C:
-			wr.pollPendingRestarts(ctx, logger, requestTTL)
+			wr.pollPendingRestarts(ctx, logger, requestTTL, tick%slowPollEvery == 0)
+			tick++
 		}
 	}
 }
 
-func (wr *WorkflowRestarter) pollPendingRestarts(ctx context.Context, logger *log.Entry, ttl time.Duration) {
+// pollPendingRestarts handles the pending restart requests. Requests older
+// than fastPollWindow and not yet close to expiry are skipped unless slowTick
+// is set.
+func (wr *WorkflowRestarter) pollPendingRestarts(ctx context.Context, logger *log.Entry, ttl time.Duration, slowTick bool) {
 	requests, err := wr.repository.GetAllPendingRestartRequests(ctx)
 	if err != nil {
 		logger.Errorf("Failed to get pending restart requests: %v", err)
@@ -77,6 +96,14 @@ func (wr *WorkflowRestarter) pollPendingRestarts(ctx context.Context, logger *lo
 			if err := wr.repository.DeleteRestartRequest(ctx, req.WorkflowRunId); err != nil {
 				logger.Errorf("Failed to delete expired restart request for workflow %d: %v", req.WorkflowRunId, err)
 			}
+			continue
+		}
+
+		// Within one slow interval of expiry a request is checked on every
+		// tick again: the next slow tick may come only after it has expired,
+		// and a run completing in that gap would be deleted unrestarted.
+		age := time.Since(req.CreatedAt)
+		if !slowTick && age > fastPollWindow && age < ttl-slowPollEvery*pollInterval {
 			continue
 		}
 

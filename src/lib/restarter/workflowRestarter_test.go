@@ -77,6 +77,7 @@ type fakeGithubAPI struct {
 	annotationsJSON   map[int64]string
 	annotationsStatus int
 
+	runCalls         int
 	prCalls          int
 	runListCalls     int
 	jobsCalls        int
@@ -122,6 +123,7 @@ func (f *fakeGithubAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write([]byte("[]"))
 	case strings.Contains(r.URL.Path, "/actions/runs/"):
+		f.runCalls++
 		_, _ = w.Write([]byte(f.runJSON))
 	case strings.HasSuffix(r.URL.Path, "/pulls"):
 		f.prCalls++
@@ -245,7 +247,7 @@ func TestPollPendingRestarts_NoRequests(t *testing.T) {
 
 	logger := log.WithField("test", true)
 	// Should not panic or error with empty request list
-	wr.pollPendingRestarts(context.Background(), logger, time.Hour)
+	wr.pollPendingRestarts(context.Background(), logger, time.Hour, true)
 }
 
 func TestPollPendingRestarts_GetError(t *testing.T) {
@@ -254,7 +256,7 @@ func TestPollPendingRestarts_GetError(t *testing.T) {
 
 	logger := log.WithField("test", true)
 	// Should not panic — just logs the error
-	wr.pollPendingRestarts(context.Background(), logger, time.Hour)
+	wr.pollPendingRestarts(context.Background(), logger, time.Hour, true)
 }
 
 func TestPollPendingRestarts_ExpiredRequest(t *testing.T) {
@@ -271,10 +273,48 @@ func TestPollPendingRestarts_ExpiredRequest(t *testing.T) {
 	wr := NewWorkflowRestarter(repo)
 
 	logger := log.WithField("test", true)
-	wr.pollPendingRestarts(context.Background(), logger, time.Hour)
+	wr.pollPendingRestarts(context.Background(), logger, time.Hour, true)
 
 	// Expired request should be deleted
 	assert.Contains(t, repo.deleted, int64(100))
+}
+
+func TestPollPendingRestarts_OldRequestPolledOnSlowTicksOnly(t *testing.T) {
+	fresh := testRequest()
+	old := testRequest()
+	old.WorkflowRunId = 43
+	old.CreatedAt = time.Now().Add(-2 * fastPollWindow)
+
+	repo := &mockRestarterRepository{requests: []repositories.RestartRequest{fresh, old}}
+	api := &fakeGithubAPI{
+		runJSON: runJSON("in_progress", "", "feature", "pull_request"),
+	}
+	wr := newTestRestarter(t, repo, api)
+	logger := log.WithField("test", true)
+
+	wr.pollPendingRestarts(context.Background(), logger, time.Hour, false)
+	assert.Equal(t, 1, api.runCalls, "a fast tick checks only the fresh request")
+
+	wr.pollPendingRestarts(context.Background(), logger, time.Hour, true)
+	assert.Equal(t, 3, api.runCalls, "a slow tick checks both requests")
+
+	assert.Empty(t, repo.deleted)
+}
+
+func TestPollPendingRestarts_RequestNearExpiryPolledOnEveryTick(t *testing.T) {
+	req := testRequest()
+	req.CreatedAt = time.Now().Add(-time.Hour + 2*time.Minute)
+
+	repo := &mockRestarterRepository{requests: []repositories.RestartRequest{req}}
+	api := &fakeGithubAPI{
+		runJSON: runJSON("completed", "failure", "main", "push"),
+	}
+	wr := newTestRestarter(t, repo, api)
+
+	wr.pollPendingRestarts(context.Background(), log.WithField("test", true), time.Hour, false)
+
+	assert.Equal(t, 1, api.restarts, "a run that fails just before its request expires is still restarted")
+	assert.Contains(t, repo.deleted, int64(42))
 }
 
 func TestHandleRestartRequest_FailureRestarts(t *testing.T) {
