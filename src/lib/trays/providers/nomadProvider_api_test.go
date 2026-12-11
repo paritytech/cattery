@@ -172,6 +172,7 @@ func TestStartDeploy_Success(t *testing.T) {
 	}
 
 	tray := newTestTray("tt", "trayid-001")
+	tray.Token = "tray-001-token"
 	err := p.StartDeploy(context.Background(), tray)
 	require.NoError(t, err)
 
@@ -190,7 +191,7 @@ func TestStartDeploy_Success(t *testing.T) {
 
 	// Meta is the bootstrap contract.
 	assert.Equal(t, "trayid-001", seenReq.Meta["tray_name"])
-	assert.NotEmpty(t, seenReq.Meta["bootstrap_token"])
+	assert.Equal(t, "tray-001-token", seenReq.Meta["bootstrap_token"], "bootstrap_token must be the tray's agent token")
 	assert.Equal(t, "https://cattery.test", seenReq.Meta["cattery_url"])
 
 	// Payload spliced our user script in and emitted the cattery exec.
@@ -293,11 +294,12 @@ func TestStartDeploy_ExtraMetadataCannotClobberContractKeys(t *testing.T) {
 	}
 
 	tray := newTestTray("tt", "trayid-005")
+	tray.Token = "tray-005-token"
 	err := p.StartDeploy(context.Background(), tray)
 	require.NoError(t, err)
 
 	assert.Equal(t, "trayid-005", seenMeta["tray_name"], "provider must overwrite operator-supplied tray_name")
-	assert.NotEqual(t, "ATTACKER", seenMeta["bootstrap_token"], "bootstrap_token must be the freshly generated one")
+	assert.Equal(t, "tray-005-token", seenMeta["bootstrap_token"], "bootstrap_token must be the tray's agent token")
 	assert.Equal(t, "https://cattery.test", seenMeta["cattery_url"], "cattery_url must be the server's advertised URL")
 	assert.Equal(t, "bar", seenMeta["foo"], "non-contract extraMetadata keys must pass through")
 }

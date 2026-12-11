@@ -150,6 +150,7 @@ CRDs installed in the cluster).
 | `config.server.listenAddress`         | `0.0.0.0:5137`                 | Agent/API listen address.                       |
 | `config.server.statusListenAddress`   | `0.0.0.0:3925`                 | Status/metrics listen address. Empty to share.  |
 | `config.server.advertiseUrl`          | `http://cattery.example.com`   | URL runners use to reach the server.            |
+| `config.server.agentAuth`             | unset (on)                     | Require each tray's own token on agent requests. |
 | `config.database.uri`                 | `mongodb://mongodb:27017/`     | MongoDB connection URI.                         |
 | `config.github`                       | `[]`                           | List of GitHub App configs.                     |
 | `config.providers`                    | `[]`                           | List of provider configs.                       |

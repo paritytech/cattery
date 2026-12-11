@@ -7,6 +7,7 @@ import (
 	"cattery/lib/trays/providers"
 	"cattery/lib/trays/repositories"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -169,7 +170,29 @@ func (tm *TrayManager) GetTrayById(ctx context.Context, trayId string) (*trays.T
 	return tray, nil
 }
 
+// ErrAlreadyRegistered is returned by Registering for a tray that already got
+// its runner registration, or is being deleted.
+var ErrAlreadyRegistered = errors.New("tray is already registered")
+
+// Registering marks the tray as registering, ahead of generating its JIT
+// runner config. A tray registers once: after it is registered, a further
+// call is refused with ErrAlreadyRegistered and leaves the tray untouched, so
+// an agent token that leaked from a job cannot be used to get a second runner
+// registration. A tray still in registering is let through, so the agent can
+// retry a registration that failed before a JIT config was handed out.
+//
+// The status is read and then updated, not swapped atomically: two
+// simultaneous calls for one tray both pass. Only the tray's own boot can make
+// them, and GitHub refuses a second runner with the same name.
 func (tm *TrayManager) Registering(ctx context.Context, trayId string) (*trays.Tray, error) {
+	current, err := tm.trayRepository.GetById(ctx, trayId)
+	if err != nil {
+		return nil, err
+	}
+	if current != nil && current.Status != trays.TrayStatusCreating && current.Status != trays.TrayStatusRegistering {
+		return nil, fmt.Errorf("%w: tray '%s' is %s", ErrAlreadyRegistered, trayId, current.Status)
+	}
+
 	tray, err := tm.trayRepository.UpdateStatus(ctx, trayId, trays.TrayStatusRegistering, 0, 0, 0, "", "", "")
 	if err != nil {
 		return nil, err

@@ -21,6 +21,7 @@ import (
 var RunnerFolder string
 var CatteryServerUrl string
 var Id string
+var Token string
 
 // shutdownCause is used as context.Cause to carry the termination reason.
 type shutdownCause struct {
@@ -31,7 +32,7 @@ type shutdownCause struct {
 func (s *shutdownCause) Error() string { return s.message }
 
 func Start() {
-	var catteryAgent = NewCatteryAgent(RunnerFolder, CatteryServerUrl, Id)
+	var catteryAgent = NewCatteryAgent(RunnerFolder, CatteryServerUrl, Id, Token)
 	catteryAgent.Start()
 }
 
@@ -44,10 +45,10 @@ type CatteryAgent struct {
 	listenerExecPath string
 }
 
-func NewCatteryAgent(runnerFolder string, catteryServerUrl string, agentId string) *CatteryAgent {
+func NewCatteryAgent(runnerFolder string, catteryServerUrl string, agentId string, token string) *CatteryAgent {
 	return &CatteryAgent{
 		logger:           log.WithFields(log.Fields{"name": "agent", "agentId": agentId}),
-		catteryClient:    catteryClient.NewCatteryClient(catteryServerUrl, agentId),
+		catteryClient:    catteryClient.NewCatteryClient(catteryServerUrl, agentId, token),
 		listenerExecPath: path.Join(runnerFolder, "bin", "Runner.Listener"),
 		agentId:          agentId,
 	}

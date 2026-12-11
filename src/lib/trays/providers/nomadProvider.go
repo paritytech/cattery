@@ -4,8 +4,6 @@ import (
 	"cattery/lib/config"
 	"cattery/lib/trays"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -41,8 +39,9 @@ const defaultRunnerFolder = "/cattery"
 //
 //  1. A fixed prelude that downloads the cattery agent binary.
 //  2. The user's optional Script, executed as a pre-agent hook.
-//  3. An exec of `cattery agent ... --runner-folder <RunnerFolder>`, using
-//     defaultRunnerFolder when RunnerFolder is empty.
+//  3. An exec of `cattery agent ... --token "$BOOTSTRAP_TOKEN"
+//     --runner-folder <RunnerFolder>`, using defaultRunnerFolder when
+//     RunnerFolder is empty.
 //
 // The script assumes meta values TRAY_NAME, BOOTSTRAP_TOKEN, CATTERY_URL are
 // exported in the environment. The parameterized parent job is responsible
@@ -154,19 +153,13 @@ func (n *NomadProvider) StartDeploy(ctx context.Context, tray *trays.Tray) error
 		return fmt.Errorf("nomad tray config missing jobId, tray %s", tray.Id)
 	}
 
-	// bootstrapToken is forwarded as a meta value and surfaces inside the
-	// guest as $BOOTSTRAP_TOKEN. It is not validated by the cattery server
-	// today; the field is plumbed through so a future change can adopt
-	// per-dispatch token validation without touching the parent-job contract.
-	bootstrapToken, err := generateBootstrapToken()
-	if err != nil {
-		return fmt.Errorf("failed to generate bootstrap token: %w", err)
-	}
-
 	payload := buildBootstrapPayload(trayConfig.Script, trayConfig.RunnerFolder)
 
 	// Provider-owned keys are written *last* so that user-supplied
 	// extraMetadata cannot accidentally clobber the bootstrap contract.
+	//
+	// bootstrap_token is the tray's agent token. It surfaces inside the guest
+	// as $BOOTSTRAP_TOKEN, and the payload passes it to the agent as --token.
 	meta := map[string]string{}
 	if tt := tray.TrayType(); tt != nil {
 		for k, v := range tt.ExtraMetadata {
@@ -174,7 +167,7 @@ func (n *NomadProvider) StartDeploy(ctx context.Context, tray *trays.Tray) error
 		}
 	}
 	meta["tray_name"] = tray.Id
-	meta["bootstrap_token"] = bootstrapToken
+	meta["bootstrap_token"] = tray.Token
 	meta["cattery_url"] = config.Get().Server.AdvertiseUrl
 
 	// Staged on tray.ProviderData before the Dispatch call so that when
@@ -354,14 +347,6 @@ func (n *NomadProvider) cleanupLeakedDispatch(ctx context.Context, ns, parentJob
 	return firstErr
 }
 
-func generateBootstrapToken() (string, error) {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
-}
-
 // buildBootstrapPayload composes the dispatched bash payload. runnerFolder
 // defaults to defaultRunnerFolder when empty.
 func buildBootstrapPayload(userScript, runnerFolder string) []byte {
@@ -382,7 +367,7 @@ func buildBootstrapPayload(userScript, runnerFolder string) []byte {
 		}
 		sb.WriteString("\n")
 	}
-	fmt.Fprintf(&sb, "exec /usr/local/bin/cattery agent -i \"$TRAY_NAME\" -s \"$CATTERY_URL\" --runner-folder %q\n", runnerFolder)
+	fmt.Fprintf(&sb, "exec /usr/local/bin/cattery agent -i \"$TRAY_NAME\" -s \"$CATTERY_URL\" --token \"$BOOTSTRAP_TOKEN\" --runner-folder %q\n", runnerFolder)
 	return []byte(sb.String())
 }
 

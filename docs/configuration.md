@@ -95,8 +95,49 @@ trayTypes:
 | listenAddress        | string | yes      | Host:port for the HTTP server to bind (e.g., 0.0.0.0:5137).                                                             |
 | statusListenAddress  | string | no       | Separate host:port for the /status and /metrics endpoints. If empty or equal to listenAddress, served on the agent port. |
 | advertiseUrl         | string | yes      | Public base URL where the server is reachable. Passed to agents.                                                         |
-| agentSecret          | string | no       | Bearer token the server requires on every `/agent/*` request. **Leave empty:** the agent does not send this token yet, so setting it rejects every agent registration. |
+| agentAuth            | bool   | no       | Require each tray's own token on its `/agent/*` requests. Defaults to `true`. See [Agent authorization](#agent-authorization). |
 | agentBinaries        | object | no       | The `/agent/download` endpoint: whether it is served, and where the server finds cattery binaries for platforms other than its own. See [Serving agent binaries](#serving-agent-binaries). |
+
+##### Agent authorization
+
+Every tray gets its own token when it is created. The provider hands the token to the machine, the agent sends it with each request as `Authorization: Bearer <token>`, and the server accepts a request for a tray only with that tray's token. A tray's id is also its runner name and is not secret; with the check on, knowing it is no longer enough to register as that tray, delete it or re-run its job.
+
+What the token does and does not protect:
+
+- It is not hidden from the job. A job runs as root on its tray and can read the token. The token only lets its holder act on that one tray.
+- A tray registers once. After its agent has received a runner registration, the token cannot get another one (`409`), so a token copied out of a job cannot be used to start a runner somewhere else.
+- The server stores a SHA-256 hash of the token, not the token.
+- `/agent/download`, `/status` and `/metrics` are not covered.
+
+How the token reaches the agent:
+
+| Provider | Where the provider puts the token                    | What you have to do                                                                                  |
+|----------|------------------------------------------------------|------------------------------------------------------------------------------------------------------|
+| docker   | `--token` argument of the container command          | Nothing.                                                                                             |
+| google   | Instance metadata `cattery-agent-token`              | The image's startup script must pass it to the agent as `--token`.                                   |
+| nomad    | Dispatch meta `bootstrap_token` (`$BOOTSTRAP_TOKEN`) | Nothing, unless your `script` replaces the generated `exec`: then pass `--token "$BOOTSTRAP_TOKEN"`. |
+
+Anything else on the tray that calls the server must send the same header. The usual case is a preemption hook that calls `POST /agent/interrupt/<tray-id>`. For a GCE image:
+
+```bash
+md() { curl -fsS -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1"; }
+
+# startup script
+cattery agent -i "$(md cattery-agent-id)" -s "$(md cattery-url)" --token "$(md cattery-agent-token)" --runner-folder /action-runner
+
+# preemption hook
+curl -fsS -X POST -H "Authorization: Bearer $(md cattery-agent-token)" "$(md cattery-url)/agent/interrupt/$(md cattery-agent-id)"
+```
+
+On GCE, instance metadata can also be read through the Compute API by anyone with `compute.instances.get` in the project. Do not grant that to the service account attached to runner VMs, or a job on one tray could read another tray's token.
+
+Responses: `401` for a missing or wrong token, `409` for a second registration.
+
+**Turning the check on for an existing installation.** `agentAuth` only controls the check; trays are given their token either way. With the check on, a tray whose agent sends no token never registers and is removed as stale, and trays created before the upgrade have no token at all. So update in this order:
+
+1. Upgrade the server with `agentAuth: false`.
+2. Update whatever starts the agent, using the table above. The agent binary on the tray must be from this version or later: an older one does not know `--token` and exits. For docker that means rebuilding the runner image.
+3. Remove `agentAuth: false`.
 
 ##### Serving agent binaries
 
@@ -210,7 +251,7 @@ Provider-specific fields:
 
 - nomad
 
-  Cattery dispatches each tray as a child of a **parameterized parent job** that must already be registered in your Nomad cluster. The provider supplies `tray_name`, `bootstrap_token` and `cattery_url` as dispatch meta plus a generated bash payload that downloads and execs the cattery agent. Resources, driver and constraints come from the parent job spec — Nomad does not allow overriding them at dispatch time, so use distinct parameterized jobs for distinct resource shapes.
+  Cattery dispatches each tray as a child of a **parameterized parent job** that must already be registered in your Nomad cluster. The provider supplies `tray_name`, `bootstrap_token` (the tray's [agent token](#agent-authorization)) and `cattery_url` as dispatch meta plus a generated bash payload that downloads and execs the cattery agent. Resources, driver and constraints come from the parent job spec — Nomad does not allow overriding them at dispatch time, so use distinct parameterized jobs for distinct resource shapes.
 
   | Key       | Type   | Required | Description                                                                                       |
   |-----------|--------|----------|---------------------------------------------------------------------------------------------------|
@@ -241,7 +282,7 @@ Provider-specific config under trayType.config:
 
 - docker config
 
-  Containers are named after the tray id and started as `<image> /action-runner/cattery/cattery agent -i <tray-id> -s <advertiseUrl> --runner-folder /action-runner` with `host.docker.internal` mapped to the host, so the image must contain the cattery binary and the Actions runner at those paths (see [examples/Dockerfile-cattery-tiny](../examples/Dockerfile-cattery-tiny)).
+  Containers are named after the tray id and started as `<image> /action-runner/cattery/cattery agent -i <tray-id> -s <advertiseUrl> --token <agent-token> --runner-folder /action-runner` with `host.docker.internal` mapped to the host, so the image must contain the cattery binary and the Actions runner at those paths (see [examples/Dockerfile-cattery-tiny](../examples/Dockerfile-cattery-tiny)).
 
   | Key        | Type   | Required | Description                                                                 |
   |------------|--------|----------|-----------------------------------------------------------------------------|
@@ -249,7 +290,7 @@ Provider-specific config under trayType.config:
 
 - google (GCE) config
 
-  Instances are named after the tray id and receive `cattery-url` (the `advertiseUrl`) and `cattery-agent-id` (the tray id) as instance metadata, plus any `extraMetadata`. The GCP project comes from the provider.
+  Instances are named after the tray id and receive `cattery-url` (the `advertiseUrl`), `cattery-agent-id` (the tray id) and `cattery-agent-token` (the tray's [agent token](#agent-authorization)) as instance metadata, plus any `extraMetadata`. The image's startup script reads them and starts the agent. The GCP project comes from the provider.
 
   | Key              | Type     | Required | Description                                                                     |
   |------------------|----------|----------|---------------------------------------------------------------------------------|
@@ -269,9 +310,9 @@ Provider-specific config under trayType.config:
 
   1. A fixed prelude that downloads the cattery agent binary for the guest's own platform from `$CATTERY_URL/agent/download?os=$(uname -s)&arch=$(uname -m)` to `/usr/local/bin/cattery` (see [Serving agent binaries](#serving-agent-binaries)).
   2. The optional `script` field, executed as a pre-agent hook.
-  3. An `exec /usr/local/bin/cattery agent -i "$TRAY_NAME" -s "$CATTERY_URL" --runner-folder <runnerFolder>`, where `<runnerFolder>` defaults to `/cattery`.
+  3. An `exec /usr/local/bin/cattery agent -i "$TRAY_NAME" -s "$CATTERY_URL" --token "$BOOTSTRAP_TOKEN" --runner-folder <runnerFolder>`, where `<runnerFolder>` defaults to `/cattery`.
 
-  To take over the agent invocation entirely (e.g. when the image starts the agent itself via systemd), put your own `exec ...` at the end of `script` — the default exec emitted afterwards becomes unreachable.
+  To take over the agent invocation entirely (e.g. when the image starts the agent itself via systemd), put your own `exec ...` at the end of `script` — the default exec emitted afterwards becomes unreachable. Your own invocation must pass `--token "$BOOTSTRAP_TOKEN"` too.
 
   **Parent-job contract.** The parameterized parent job must declare the `parameterized` stanza at the job level *and* materialize the dispatched payload at the task level via `dispatch_payload`. Without `dispatch_payload`, Nomad accepts the dispatch but never writes the payload bytes anywhere the task can read.
 

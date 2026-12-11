@@ -5,6 +5,10 @@ server:
   # statusListenAddress: "0.0.0.0:5138"
   # Public URL the agents use to reach this server.
   advertiseUrl: https://cattery.my-org.com
+  # Optional. Require each tray's own token on its /agent/* requests. On by
+  # default. Set to false while trays that do not send a token yet are still
+  # being updated.
+  # agentAuth: true
   # Optional. Cattery binaries served to trays through
   #   GET /agent/download?os=<os>&arch=<arch>
   # The server's own platform is always served from its own executable; any
@@ -121,8 +125,9 @@ trayTypes:
     maxTrays: 3              # max number of VMs of this type
     maxParallelCreation: 5   # optional, defaults to 10
     shutdown: true
-    # Forwarded as GCE instance metadata alongside cattery-url and
-    # cattery-agent-id; consumed by the image's startup script.
+    # Forwarded as GCE instance metadata alongside cattery-url,
+    # cattery-agent-id and cattery-agent-token; consumed by the image's
+    # startup script, which must pass the token to the agent as --token.
     extraMetadata:
       # can be: version (0.0.2), server (to download binary from server) or a commit hash
       cattery-agent-version: 0.0.4

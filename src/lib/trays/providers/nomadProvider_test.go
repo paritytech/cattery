@@ -2,7 +2,6 @@ package providers
 
 import (
 	"cattery/lib/config"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,23 +11,12 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestGenerateBootstrapToken(t *testing.T) {
-	t.Run("returns 64 hex chars", func(t *testing.T) {
-		tok, err := generateBootstrapToken()
-		assert.NoError(t, err)
-		assert.Len(t, tok, 64)
-		_, err = hex.DecodeString(tok)
-		assert.NoError(t, err, "token must be valid hex")
-	})
-
-	t.Run("two calls produce distinct tokens", func(t *testing.T) {
-		a, _ := generateBootstrapToken()
-		b, _ := generateBootstrapToken()
-		assert.NotEqual(t, a, b)
-	})
-}
-
 func TestBuildBootstrapPayload(t *testing.T) {
+	t.Run("exec passes the bootstrap token to the agent", func(t *testing.T) {
+		out := string(buildBootstrapPayload("", ""))
+		assert.Contains(t, out, `exec /usr/local/bin/cattery agent -i "$TRAY_NAME" -s "$CATTERY_URL" --token "$BOOTSTRAP_TOKEN" --runner-folder "/cattery"`)
+	})
+
 	t.Run("empty runnerFolder defaults to /cattery", func(t *testing.T) {
 		out := string(buildBootstrapPayload("", ""))
 		assert.Contains(t, out, `--runner-folder "/cattery"`)

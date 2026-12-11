@@ -88,8 +88,9 @@ func (g *GceProvider) StartDeploy(ctx context.Context, tray *trays.Tray) error {
 
 	metadata := createGcpMetadata(
 		map[string]string{
-			"cattery-url":      config.Get().Server.AdvertiseUrl,
-			"cattery-agent-id": tray.Id,
+			"cattery-url":         config.Get().Server.AdvertiseUrl,
+			"cattery-agent-id":    tray.Id,
+			"cattery-agent-token": tray.Token,
 		},
 		extraMetadata,
 	)

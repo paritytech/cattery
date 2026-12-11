@@ -401,19 +401,30 @@ trayTypes:
 	assert.Contains(t, err.Error(), "provider nonexistent-provider for trayType broken not found")
 }
 
-func TestLoadConfig_AgentSecret(t *testing.T) {
-	tempFile, err := os.CreateTemp("", "config_secret*.yaml")
-	if err != nil {
-		t.Fatalf("Failed to create temp file: %v", err)
+func TestLoadConfig_AgentAuth(t *testing.T) {
+	tests := []struct {
+		name        string
+		serverExtra string
+		want        bool
+	}{
+		{name: "on when unset", serverExtra: "", want: true},
+		{name: "on when true", serverExtra: "  agentAuth: true\n", want: true},
+		{name: "off when false", serverExtra: "  agentAuth: false\n", want: false},
 	}
-	defer os.Remove(tempFile.Name())
 
-	secretConfig := `
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tempFile, err := os.CreateTemp("", "config_agent_auth*.yaml")
+			if err != nil {
+				t.Fatalf("Failed to create temp file: %v", err)
+			}
+			defer os.Remove(tempFile.Name())
+
+			authConfig := `
 server:
   listenAddress: ":8080"
   advertiseUrl: "http://localhost:8080"
-  agentSecret: "my-secret-token"
-database:
+` + tt.serverExtra + `database:
   uri: "mongodb://localhost:27017"
   database: "cattery"
 github:
@@ -431,15 +442,17 @@ trayTypes:
     runnerGroupId: 1
     githubOrg: "test-org"
 `
-	_, err = tempFile.Write([]byte(secretConfig))
-	assert.NoError(t, err)
-	tempFile.Close()
+			_, err = tempFile.Write([]byte(authConfig))
+			assert.NoError(t, err)
+			tempFile.Close()
 
-	configPath := tempFile.Name()
-	config, err := LoadConfig(&configPath)
+			configPath := tempFile.Name()
+			config, err := LoadConfig(&configPath)
 
-	assert.NoError(t, err)
-	assert.Equal(t, "my-secret-token", config.Server.AgentSecret)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, config.Server.IsAgentAuthEnabled())
+		})
+	}
 }
 
 func TestLoadConfig_AgentBinaries(t *testing.T) {

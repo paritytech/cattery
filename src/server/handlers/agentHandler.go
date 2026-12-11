@@ -6,6 +6,7 @@ import (
 	"cattery/lib/config"
 	"cattery/lib/messages"
 	"cattery/lib/metrics"
+	"cattery/lib/trayManager"
 	"cattery/lib/trays"
 	"context"
 	"encoding/json"
@@ -27,7 +28,7 @@ func (h *Handlers) AgentRegister(responseWriter http.ResponseWriter, r *http.Req
 		"call":    "AgentRegister",
 	})
 
-	logger.Tracef("AgentRegister: %v", r)
+	logger.Tracef("AgentRegister: %s %s", r.Method, r.URL.Path)
 
 	_, code, errMsg := h.authenticateAgent(r)
 	if code != 0 {
@@ -45,6 +46,11 @@ func (h *Handlers) AgentRegister(responseWriter http.ResponseWriter, r *http.Req
 	logger.Debug("Agent registration request")
 
 	tray, err := h.TrayManager.Registering(r.Context(), agentId)
+	if errors.Is(err, trayManager.ErrAlreadyRegistered) {
+		logger.Warnf("Registration refused: %v", err)
+		http.Error(responseWriter, "agent is already registered", http.StatusConflict)
+		return
+	}
 	if err != nil {
 		errMsg := fmt.Sprintf("Failed to update tray status for agent '%s': %v", agentId, err)
 		logger.Error(errMsg)
@@ -106,39 +112,40 @@ func (h *Handlers) AgentRegister(responseWriter http.ResponseWriter, r *http.Req
 	logger.Infof("Agent %s registered with runner ID %d", agentId, newAgent.RunnerId)
 }
 
-// authenticateAgent checks the optional Bearer token and verifies the tray exists.
+// authenticateAgent verifies the tray exists and, unless server.agentAuth is
+// off, that the request carries that tray's own token as a Bearer token.
 // Returns the tray on success, or (nil, statusCode, errorMessage) on failure.
+//
+// The token is per tray, so a caller can only act on the tray it was issued
+// for. It is not a secret from the job running on that tray.
 func (h *Handlers) authenticateAgent(r *http.Request) (*trays.Tray, int, string) {
-	secret := config.Get().Server.AgentSecret
-	if secret != "" {
-		header := r.Header.Get("Authorization")
-		if header == "" {
-			return nil, http.StatusUnauthorized, "missing Authorization header"
-		}
-
-		const prefix = "Bearer "
-		if len(header) < len(prefix) || header[:len(prefix)] != prefix {
-			return nil, http.StatusUnauthorized, "invalid Authorization header format"
-		}
-
-		if header[len(prefix):] != secret {
-			return nil, http.StatusUnauthorized, "invalid agent secret"
-		}
+	tray, err := h.TrayManager.GetTrayById(r.Context(), r.PathValue("id"))
+	if err != nil {
+		return nil, http.StatusInternalServerError, "failed to look up agent"
+	}
+	if tray == nil {
+		return nil, http.StatusNotFound, "unknown agent"
 	}
 
-	agentId := r.PathValue("id")
-	if agentId != "" {
-		tray, err := h.TrayManager.GetTrayById(r.Context(), agentId)
-		if err != nil {
-			return nil, http.StatusInternalServerError, "failed to look up agent"
-		}
-		if tray == nil {
-			return nil, http.StatusNotFound, "unknown agent"
-		}
+	if !config.Get().Server.IsAgentAuthEnabled() {
 		return tray, 0, ""
 	}
 
-	return nil, 0, ""
+	header := r.Header.Get("Authorization")
+	if header == "" {
+		return nil, http.StatusUnauthorized, "missing Authorization header"
+	}
+
+	token, ok := strings.CutPrefix(header, "Bearer ")
+	if !ok {
+		return nil, http.StatusUnauthorized, "invalid Authorization header format"
+	}
+
+	if !tray.CheckToken(token) {
+		return nil, http.StatusUnauthorized, "invalid agent token"
+	}
+
+	return tray, 0, ""
 }
 
 // AgentUnregister is a handler for agent unregister requests
@@ -148,7 +155,7 @@ func (h *Handlers) AgentUnregister(responseWriter http.ResponseWriter, r *http.R
 		"call":    "AgentUnregister",
 	})
 
-	logger.Tracef("AgentUnregister: %v", r)
+	logger.Tracef("AgentUnregister: %s %s", r.Method, r.URL.Path)
 
 	tray, code, errMsg := h.authenticateAgent(r)
 	if code != 0 {
@@ -266,7 +273,7 @@ func (h *Handlers) AgentPing(responseWriter http.ResponseWriter, r *http.Request
 		"call":    "AgentPing",
 	})
 
-	logger.Tracef("AgentPing: %v", r)
+	logger.Tracef("AgentPing: %s %s", r.Method, r.URL.Path)
 
 	tray, code, authErr := h.authenticateAgent(r)
 	if code != 0 {
@@ -322,7 +329,7 @@ func (h *Handlers) AgentInterrupt(responseWriter http.ResponseWriter, r *http.Re
 		"call":    "AgentRestart",
 	})
 
-	logger.Tracef("AgentRestart: %v", r)
+	logger.Tracef("AgentRestart: %s %s", r.Method, r.URL.Path)
 
 	tray, code, errMsg := h.authenticateAgent(r)
 	if code != 0 {

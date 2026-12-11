@@ -188,10 +188,18 @@ type ServerConfig struct {
 	// If empty or equal to ListenAddress, these routes are served on the agent port.
 	StatusListenAddress string `yaml:"statusListenAddress"`
 	AdvertiseUrl        string `yaml:"advertiseUrl" validate:"required"`
-	AgentSecret         string `yaml:"agentSecret"`
+	// AgentAuth makes the server require a tray's own token on its /agent/*
+	// requests. On when unset. Trays are given their token either way; this
+	// only turns the check on or off.
+	AgentAuth *bool `yaml:"agentAuth"`
 	// AgentBinaries configures where GET /agent/download finds cattery
 	// binaries for platforms other than the server's own.
 	AgentBinaries AgentBinariesConfig `yaml:"agentBinaries"`
+}
+
+// IsAgentAuthEnabled reports whether /agent/* requests must carry the tray's token.
+func (s ServerConfig) IsAgentAuthEnabled() bool {
+	return s.AgentAuth == nil || *s.AgentAuth
 }
 
 // AgentBinariesConfig configures the cattery binaries the server hands out to

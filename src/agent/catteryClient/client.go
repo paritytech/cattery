@@ -30,6 +30,9 @@ type CatteryClient struct {
 	baseURL    string
 	logger     *logrus.Entry
 	agentId    string
+	// token is the tray's agent token, sent as a Bearer token with every
+	// request. Empty sends no Authorization header.
+	token string
 
 	// maxAttempts and retryDelay control the retry policy applied to every
 	// request. Transient failures (network errors, 5xx, 404) retry up to
@@ -39,12 +42,13 @@ type CatteryClient struct {
 	retryDelay  time.Duration
 }
 
-func NewCatteryClient(baseURL string, agentId string) *CatteryClient {
+func NewCatteryClient(baseURL string, agentId string, token string) *CatteryClient {
 	return &CatteryClient{
 		httpClient:  &http.Client{Timeout: requestTimeout},
 		baseURL:     baseURL,
 		logger:      logrus.WithField("name", "catteryClient"),
 		agentId:     agentId,
+		token:       token,
 		maxAttempts: defaultMaxAttempts,
 		retryDelay:  defaultRetryDelay,
 	}
@@ -137,6 +141,9 @@ func (c *CatteryClient) try(method, requestUrl string, body []byte, dest any) (e
 	request, err := http.NewRequest(method, requestUrl, bodyReader)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err), false
+	}
+	if c.token != "" {
+		request.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	response, err := c.httpClient.Do(request)
 	if err != nil {

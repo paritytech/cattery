@@ -20,10 +20,53 @@ import (
 // retry policy fast enough for unit tests.
 func newTestClient(t *testing.T, baseURL string) *CatteryClient {
 	t.Helper()
-	c := NewCatteryClient(baseURL, "test-agent")
+	c := NewCatteryClient(baseURL, "test-agent", "test-token")
 	c.maxAttempts = 3
 	c.retryDelay = 1 * time.Millisecond
 	return c
+}
+
+func TestRequests_CarryAgentToken(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.URL.Path] = r.Header.Get("Authorization")
+		mu.Unlock()
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+
+	c := newTestClient(t, server.URL)
+	_, _, err := c.RegisterAgent("test-agent")
+	require.NoError(t, err)
+	_, err = c.Ping()
+	require.NoError(t, err)
+	require.NoError(t, c.UnregisterAgent(&agents.Agent{AgentId: "test-agent"}, messages.UnregisterReasonDone, "done"))
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, map[string]string{
+		"/agent/register/test-agent":   "Bearer test-token",
+		"/agent/ping/test-agent":       "Bearer test-token",
+		"/agent/unregister/test-agent": "Bearer test-token",
+	}, seen)
+}
+
+func TestRequests_NoTokenSendsNoAuthorizationHeader(t *testing.T) {
+	var hasHeader atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, present := r.Header["Authorization"]
+		hasHeader.Store(present)
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+
+	c := NewCatteryClient(server.URL, "test-agent", "")
+	_, err := c.Ping()
+
+	require.NoError(t, err)
+	assert.False(t, hasHeader.Load())
 }
 
 func TestRegisterAgent_Success(t *testing.T) {
