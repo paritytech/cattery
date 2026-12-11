@@ -61,9 +61,13 @@ func (m *MockTrayRepository) Delete(_ context.Context, trayId string) error {
 	return nil
 }
 
-func (m *MockTrayRepository) UpdateStatus(_ context.Context, trayId string, status trays.TrayStatus, jobRunId int64, workflowRunId int64, ghRunnerId int64, repository string, jobName string, workflowName string) (*trays.Tray, error) {
+func (m *MockTrayRepository) UpdateStatus(ctx context.Context, trayId string, status trays.TrayStatus, jobRunId int64, workflowRunId int64, ghRunnerId int64, repository string, jobName string, workflowName string) (*trays.Tray, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Like a real database, refuse a write on a cancelled context.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if m.UpdateErr != nil {
 		return nil, m.UpdateErr
 	}

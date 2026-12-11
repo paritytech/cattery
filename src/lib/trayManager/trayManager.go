@@ -180,15 +180,36 @@ func (tm *TrayManager) Registering(ctx context.Context, trayId string) (*trays.T
 	return tray, nil
 }
 
-func (tm *TrayManager) Registered(ctx context.Context, trayId string, ghRunnerId int64) (*trays.Tray, error) {
-	tray, err := tm.trayRepository.UpdateStatus(ctx, trayId, trays.TrayStatusRegistered, 0, 0, ghRunnerId, "", "", "")
-	if err != nil {
-		return nil, err
+// registeredTimeout bounds the write in Registered, which the caller's
+// cancellation no longer ends.
+const registeredTimeout = 15 * time.Second
+
+// Registered records the runner GitHub has just issued for the tray. The
+// runner's credential may be handed out only after it returns nil.
+//
+// The runner already exists on GitHub, so the write does not stop when the
+// caller's context is cancelled (an agent dropping its connection), and a
+// runner that could not be recorded is deregistered again: nothing else would
+// ever remove it.
+func (tm *TrayManager) Registered(ctx context.Context, tray *trays.Tray, ghRunnerId int64) (*trays.Tray, error) {
+	ctx = context.WithoutCancel(ctx)
+	writeCtx, cancel := context.WithTimeout(ctx, registeredTimeout)
+	defer cancel()
+
+	updated, err := tm.trayRepository.UpdateStatus(writeCtx, tray.Id, trays.TrayStatusRegistered, 0, 0, ghRunnerId, "", "", "")
+	if err == nil && updated == nil {
+		err = fmt.Errorf("tray not found")
 	}
-	if tray == nil {
-		return nil, fmt.Errorf("failed to update tray status for tray '%s'", trayId)
+	if err == nil {
+		return updated, nil
 	}
-	return tray, nil
+
+	if tm.runnerRemover != nil {
+		if rmErr := tm.runnerRemover.RemoveRunner(ctx, tray.TrayTypeName, ghRunnerId); rmErr != nil {
+			log.Errorf("Runner %d of tray %s is left registered on GitHub: %v", ghRunnerId, tray.Id, rmErr)
+		}
+	}
+	return nil, fmt.Errorf("failed to record runner %d for tray '%s': %w", ghRunnerId, tray.Id, err)
 }
 
 func (tm *TrayManager) SetJob(ctx context.Context, trayId string, jobRunId int64, workflowRunId int64, repository string, jobName string, workflowName string) (*trays.Tray, error) {
@@ -210,8 +231,13 @@ func (tm *TrayManager) SetJob(ctx context.Context, trayId string, jobRunId int64
 // never happen. So its runner is deregistered from GitHub first, and GitHub
 // refuses that while the runner is executing a job. If the runner cannot be
 // deregistered, the tray is left untouched and an error is returned.
+//
+// A registering tray has a runner on record only if its agent registered and
+// then asked again. It is treated the same, so that runner is not left behind.
 func (tm *TrayManager) DeleteTray(ctx context.Context, tray *trays.Tray) (*trays.Tray, error) {
-	if tray.Status == trays.TrayStatusRegistered && tm.runnerRemover != nil {
+	hasRunner := tray.GitHubRunnerId != 0 &&
+		(tray.Status == trays.TrayStatusRegistered || tray.Status == trays.TrayStatusRegistering)
+	if hasRunner && tm.runnerRemover != nil {
 		if err := tm.runnerRemover.RemoveRunner(ctx, tray.TrayTypeName, tray.GitHubRunnerId); err != nil {
 			return nil, fmt.Errorf("runner %d was not deregistered: %w", tray.GitHubRunnerId, err)
 		}

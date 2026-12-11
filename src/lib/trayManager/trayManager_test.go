@@ -498,13 +498,15 @@ func (m *mockRunnerRemover) RemoveRunner(_ context.Context, _ string, runnerId i
 
 // A registered tray may be running a job whose JobStarted message is late or
 // lost. GitHub refuses to deregister such a runner, and the tray must then be
-// left untouched. Trays in other statuses are deleted without asking GitHub.
+// left untouched. So must a tray that registered and is registering again.
+// Other trays are deleted without asking GitHub.
 func TestDeleteTray_ChecksRunnerOfRegisteredTray(t *testing.T) {
 	busy := errors.New("job still running")
 
 	tests := []struct {
 		name        string
 		status      trays.TrayStatus
+		noRunner    bool
 		removeErr   error
 		wantAsked   bool
 		wantDeleted bool
@@ -512,7 +514,9 @@ func TestDeleteTray_ChecksRunnerOfRegisteredTray(t *testing.T) {
 		{name: "registered, runner deregistered", status: trays.TrayStatusRegistered, wantAsked: true, wantDeleted: true},
 		{name: "registered, runner busy", status: trays.TrayStatusRegistered, removeErr: busy, wantAsked: true},
 		{name: "running", status: trays.TrayStatusRunning, removeErr: busy, wantDeleted: true},
-		{name: "registering", status: trays.TrayStatusRegistering, removeErr: busy, wantDeleted: true},
+		{name: "registering, no runner yet", status: trays.TrayStatusRegistering, noRunner: true, removeErr: busy, wantDeleted: true},
+		{name: "registering again, runner deregistered", status: trays.TrayStatusRegistering, wantAsked: true, wantDeleted: true},
+		{name: "registering again, runner busy", status: trays.TrayStatusRegistering, removeErr: busy, wantAsked: true},
 		{name: "deleting", status: trays.TrayStatusDeleting, removeErr: busy, wantDeleted: true},
 	}
 
@@ -520,6 +524,9 @@ func TestDeleteTray_ChecksRunnerOfRegisteredTray(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := testutil.NewMockTrayRepository()
 			repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", TrayTypeName: "t1", GitHubRunnerId: 99, Status: tc.status}
+			if tc.noRunner {
+				repo.Trays["tray-1"].GitHubRunnerId = 0
+			}
 			prov := &mockProvider{name: "docker"}
 			remover := &mockRunnerRemover{err: tc.removeErr}
 			tm := NewTrayManager(repo, &mockProviderFactory{provider: prov}, remover)
@@ -600,10 +607,57 @@ func TestRegistered(t *testing.T) {
 	repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: trays.TrayStatusRegistering}
 	tm := newTestManager(repo, &mockProviderFactory{})
 
-	tray, err := tm.Registered(context.Background(), "tray-1", 42)
+	tray, err := tm.Registered(context.Background(), repo.Trays["tray-1"], 42)
 	assert.NoError(t, err)
 	assert.Equal(t, trays.TrayStatusRegistered, tray.Status)
 	assert.Equal(t, int64(42), tray.GitHubRunnerId)
+}
+
+// The runner exists on GitHub by the time Registered is called, so a caller
+// that has gone away must not stop it from being recorded.
+func TestRegistered_IgnoresCallerCancellation(t *testing.T) {
+	repo := testutil.NewMockTrayRepository()
+	repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: trays.TrayStatusRegistering}
+	tm := newTestManager(repo, &mockProviderFactory{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := tm.Registered(ctx, repo.Trays["tray-1"], 42)
+	assert.NoError(t, err)
+	assert.Equal(t, trays.TrayStatusRegistered, repo.Trays["tray-1"].Status)
+	assert.Equal(t, int64(42), repo.Trays["tray-1"].GitHubRunnerId)
+}
+
+// A runner that could not be recorded would never be removed by anything
+// else, so Registered deregisters it itself.
+func TestRegistered_NotRecorded_RemovesRunner(t *testing.T) {
+	tests := []struct {
+		name      string
+		updateErr error
+		trayGone  bool
+	}{
+		{name: "write fails", updateErr: errors.New("db error")},
+		{name: "tray deleted meanwhile", trayGone: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := testutil.NewMockTrayRepository()
+			tray := &trays.Tray{Id: "tray-1", TrayTypeName: "t1", Status: trays.TrayStatusRegistering}
+			if !tc.trayGone {
+				repo.Trays["tray-1"] = tray
+			}
+			repo.UpdateErr = tc.updateErr
+			remover := &mockRunnerRemover{}
+			tm := NewTrayManager(repo, &mockProviderFactory{}, remover)
+
+			_, err := tm.Registered(context.Background(), tray, 42)
+
+			assert.Error(t, err)
+			assert.Equal(t, []int64{42}, remover.calls)
+		})
+	}
 }
 
 func TestSetJob(t *testing.T) {

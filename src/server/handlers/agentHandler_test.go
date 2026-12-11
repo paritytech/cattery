@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/actions/scaleset"
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -672,6 +673,78 @@ func TestAgentRegister_UnknownTray(t *testing.T) {
 
 	assert.Equal(t, http.StatusNotFound, w.Code)
 	assert.Contains(t, w.Body.String(), "unknown agent")
+}
+
+// stubJitGenerator issues runner 42. onIssued runs once the runner exists on
+// GitHub; removed lists the runners deregistered again.
+type stubJitGenerator struct {
+	onIssued func()
+	removed  []int64
+}
+
+func (s *stubJitGenerator) GenerateJitRunnerConfig(_ context.Context, runnerName string) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	if s.onIssued != nil {
+		s.onIssued()
+	}
+	return &scaleset.RunnerScaleSetJitRunnerConfig{
+		Runner:           &scaleset.RunnerReference{ID: 42, Name: runnerName},
+		EncodedJITConfig: "jit-config",
+	}, nil
+}
+
+func (s *stubJitGenerator) RemoveRunner(_ context.Context, runnerId int64) error {
+	s.removed = append(s.removed, runnerId)
+	return nil
+}
+
+// setupRegister serves AgentRegister for one tray, "tray-1", that has not
+// registered yet, wired to gen the way the server wires the JIT registry.
+func setupRegister(t *testing.T, gen *stubJitGenerator) (*testutil.MockTrayRepository, *http.ServeMux) {
+	config.SetForTest(t, &config.CatteryConfig{
+		TrayTypes: []*config.TrayType{{Name: "t1", Provider: "mock", GitHubOrg: "org"}},
+	})
+
+	repo := testutil.NewMockTrayRepository()
+	repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", TrayTypeName: "t1", Status: trays.TrayStatusCreating}
+
+	h := setupHandlers(repo)
+	h.JitRegistry.Register("t1", gen)
+	h.TrayManager = trayManager.NewTrayManager(repo, &mockProviderFactory{}, h.JitRegistry)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /agent/register/{id}", h.AgentRegister)
+	return repo, mux
+}
+
+// An agent that drops its connection once GitHub has issued the runner must
+// not keep that runner from being recorded.
+func TestAgentRegister_ClientGone_RunnerStillRecorded(t *testing.T) {
+	ctx, clientGone := context.WithCancel(context.Background())
+	gen := &stubJitGenerator{onIssued: clientGone}
+	repo, mux := setupRegister(t, gen)
+
+	req := httptest.NewRequest("GET", "/agent/register/tray-1", nil).WithContext(ctx)
+	mux.ServeHTTP(httptest.NewRecorder(), req)
+
+	assert.Equal(t, trays.TrayStatusRegistered, repo.Trays["tray-1"].Status)
+	assert.Equal(t, int64(42), repo.Trays["tray-1"].GitHubRunnerId)
+	assert.Empty(t, gen.removed)
+}
+
+// A runner that could not be recorded is deregistered, and its credential is
+// not sent.
+func TestAgentRegister_NotRecorded_NoCredential(t *testing.T) {
+	gen := &stubJitGenerator{}
+	repo, mux := setupRegister(t, gen)
+	gen.onIssued = func() { repo.UpdateErr = errors.New("db error") }
+
+	req := httptest.NewRequest("GET", "/agent/register/tray-1", nil)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.NotContains(t, w.Body.String(), "jit-config")
+	assert.Equal(t, []int64{42}, gen.removed)
 }
 
 // --- authenticateAgent tests ---

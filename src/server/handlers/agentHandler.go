@@ -86,6 +86,14 @@ func (h *Handlers) AgentRegister(responseWriter http.ResponseWriter, r *http.Req
 		Shutdown: trayType.Shutdown,
 	}
 
+	// The runner is recorded before its credential is sent: a runner the tray
+	// has no record of could never be deregistered.
+	if _, err = h.TrayManager.Registered(r.Context(), tray, newAgent.RunnerId); err != nil {
+		logger.Error(err)
+		http.Error(responseWriter, "Failed to register agent", http.StatusInternalServerError)
+		return
+	}
+
 	registerResponse := messages.RegisterResponse{
 		Agent:     newAgent,
 		JitConfig: jitConfig,
@@ -96,11 +104,6 @@ func (h *Handlers) AgentRegister(responseWriter http.ResponseWriter, r *http.Req
 		// Response headers already sent; can only log, not send http.Error
 		logger.Errorf("Failed to encode response: %v", err)
 		return
-	}
-
-	_, err = h.TrayManager.Registered(r.Context(), agentId, int64(jitRunnerConfig.Runner.ID))
-	if err != nil {
-		logger.Errorf("%v", err)
 	}
 
 	logger.Infof("Agent %s registered with runner ID %d", agentId, newAgent.RunnerId)
