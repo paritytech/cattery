@@ -4,6 +4,7 @@ import (
 	"cattery/lib/trays"
 	"cattery/lib/trays/repositories"
 	"context"
+	"slices"
 	"sync"
 	"time"
 )
@@ -61,7 +62,7 @@ func (m *MockTrayRepository) Delete(_ context.Context, trayId string) error {
 	return nil
 }
 
-func (m *MockTrayRepository) UpdateStatus(_ context.Context, trayId string, status trays.TrayStatus, jobRunId int64, workflowRunId int64, ghRunnerId int64, repository string, jobName string, workflowName string) (*trays.Tray, error) {
+func (m *MockTrayRepository) UpdateStatus(_ context.Context, trayId string, status trays.TrayStatus, jobRunId int64, workflowRunId int64, ghRunnerId int64, repository string, jobName string, workflowName string, from ...trays.TrayStatus) (*trays.Tray, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.UpdateErr != nil {
@@ -69,6 +70,9 @@ func (m *MockTrayRepository) UpdateStatus(_ context.Context, trayId string, stat
 	}
 	tray, ok := m.Trays[trayId]
 	if !ok {
+		return nil, nil
+	}
+	if len(from) > 0 && !slices.Contains(from, tray.Status) {
 		return nil, nil
 	}
 	tray.Status = status

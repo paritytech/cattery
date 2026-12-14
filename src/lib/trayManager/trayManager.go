@@ -170,48 +170,58 @@ func (tm *TrayManager) GetTrayById(ctx context.Context, trayId string) (*trays.T
 	return tray, nil
 }
 
-// ErrAlreadyRegistered is returned by Registering for a tray that already got
-// its runner registration, or is being deleted.
+// ErrAlreadyRegistered is returned by Registering and Registered for a tray
+// that already got its runner registration, or is being deleted. The tray is
+// left untouched.
 var ErrAlreadyRegistered = errors.New("tray is already registered")
 
 // Registering marks the tray as registering, ahead of generating its JIT
-// runner config. A tray registers once: after it is registered, a further
-// call is refused with ErrAlreadyRegistered and leaves the tray untouched, so
-// an agent token that leaked from a job cannot be used to get a second runner
-// registration. A tray still in registering is let through, so the agent can
-// retry a registration that failed before a JIT config was handed out.
-//
-// The status is read and then updated, not swapped atomically: two
-// simultaneous calls for one tray both pass. Only the tray's own boot can make
-// them, and GitHub refuses a second runner with the same name.
+// runner config. A tray registers once, so an agent token that leaked from a
+// job cannot be used to get a second runner registration: a tray that is
+// already registered is refused with ErrAlreadyRegistered. A tray still in
+// registering is let through, so the agent can retry a registration that
+// failed before a JIT config was handed out. The status check is part of the
+// update, so a late call cannot move a registered tray back.
 func (tm *TrayManager) Registering(ctx context.Context, trayId string) (*trays.Tray, error) {
-	current, err := tm.trayRepository.GetById(ctx, trayId)
-	if err != nil {
-		return nil, err
-	}
-	if current != nil && current.Status != trays.TrayStatusCreating && current.Status != trays.TrayStatusRegistering {
-		return nil, fmt.Errorf("%w: tray '%s' is %s", ErrAlreadyRegistered, trayId, current.Status)
-	}
-
-	tray, err := tm.trayRepository.UpdateStatus(ctx, trayId, trays.TrayStatusRegistering, 0, 0, 0, "", "", "")
+	tray, err := tm.trayRepository.UpdateStatus(ctx, trayId, trays.TrayStatusRegistering, 0, 0, 0, "", "", "",
+		trays.TrayStatusCreating, trays.TrayStatusRegistering)
 	if err != nil {
 		return nil, err
 	}
 	if tray == nil {
-		return nil, fmt.Errorf("failed to update tray status for tray '%s'", trayId)
+		return nil, tm.registrationRefused(ctx, trayId)
 	}
 	return tray, nil
 }
 
+// Registered records the runner the tray was registered as, moving it from
+// registering to registered. The status check is part of the update, so of
+// several calls for one tray one succeeds and the others get
+// ErrAlreadyRegistered. The JIT config may be handed out only after this
+// succeeded.
 func (tm *TrayManager) Registered(ctx context.Context, trayId string, ghRunnerId int64) (*trays.Tray, error) {
-	tray, err := tm.trayRepository.UpdateStatus(ctx, trayId, trays.TrayStatusRegistered, 0, 0, ghRunnerId, "", "", "")
+	tray, err := tm.trayRepository.UpdateStatus(ctx, trayId, trays.TrayStatusRegistered, 0, 0, ghRunnerId, "", "", "",
+		trays.TrayStatusRegistering)
 	if err != nil {
 		return nil, err
 	}
 	if tray == nil {
-		return nil, fmt.Errorf("failed to update tray status for tray '%s'", trayId)
+		return nil, tm.registrationRefused(ctx, trayId)
 	}
 	return tray, nil
+}
+
+// registrationRefused returns the error for a registration update that matched
+// no tray: the tray is missing, or not in a status the update is allowed from.
+func (tm *TrayManager) registrationRefused(ctx context.Context, trayId string) error {
+	current, err := tm.trayRepository.GetById(ctx, trayId)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return fmt.Errorf("tray '%s' not found", trayId)
+	}
+	return fmt.Errorf("%w: tray '%s' is %s", ErrAlreadyRegistered, trayId, current.Status)
 }
 
 func (tm *TrayManager) SetJob(ctx context.Context, trayId string, jobRunId int64, workflowRunId int64, repository string, jobName string, workflowName string) (*trays.Tray, error) {

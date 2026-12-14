@@ -113,7 +113,7 @@ How the token reaches the agent:
 
 | Provider | Where the provider puts the token                    | What you have to do                                                                                  |
 |----------|------------------------------------------------------|------------------------------------------------------------------------------------------------------|
-| docker   | `--token` argument of the container command          | Nothing.                                                                                             |
+| docker   | `--token` argument of the container command          | Nothing, but the image's cattery binary must know `--token` (this version or later).                 |
 | google   | Instance metadata `cattery-agent-token`              | The image's startup script must pass it to the agent as `--token`.                                   |
 | nomad    | Dispatch meta `bootstrap_token` (`$BOOTSTRAP_TOKEN`) | Nothing, unless your `script` replaces the generated `exec`: then pass `--token "$BOOTSTRAP_TOKEN"`. |
 
@@ -135,9 +135,10 @@ Responses: `401` for a missing or wrong token, `409` for a second registration.
 
 **Turning the check on for an existing installation.** `agentAuth` only controls the check; trays are given their token either way. With the check on, a tray whose agent sends no token never registers and is removed as stale, and trays created before the upgrade have no token at all. So update in this order:
 
-1. Upgrade the server with `agentAuth: false`.
-2. Update whatever starts the agent, using the table above. The agent binary on the tray must be from this version or later: an older one does not know `--token` and exits. For docker that means rebuilding the runner image.
-3. Remove `agentAuth: false`.
+1. Put an agent binary of this version or later on the trays: rebuild the docker runner image, rebuild the GCE image. Do this before upgrading the server. The upgraded server starts docker containers with `--token`, whatever `agentAuth` is set to, and an older agent does not know that flag and exits. The new agent works with an older server. Nomad trays that run the generated payload download the binary from the server and need nothing.
+2. Upgrade the server with `agentAuth: false`.
+3. Make whatever starts the agent pass the token, using the table above.
+4. Remove `agentAuth: false` once the trays created before step 3 are gone.
 
 ##### Serving agent binaries
 

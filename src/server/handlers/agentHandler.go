@@ -85,10 +85,35 @@ func (h *Handlers) AgentRegister(responseWriter http.ResponseWriter, r *http.Req
 	}
 
 	jitConfig := jitRunnerConfig.EncodedJITConfig
+	runnerId := int64(jitRunnerConfig.Runner.ID)
+
+	// The registration is saved before the JIT config leaves the server, and
+	// only the request that saved it hands the config out. That is what keeps
+	// a tray to one registration when its requests race, or when the save
+	// fails.
+	if _, err = h.TrayManager.Registered(r.Context(), agentId, runnerId); err != nil {
+		// The config is dropped, so its runner must not stay on GitHub: it
+		// would hold the tray's name and a retry could not get another. An
+		// agent that went away is one reason to end up here, and it cancels
+		// the request context, so the removal must not depend on it.
+		// RemoveRunner sets its own timeout.
+		if removeErr := jitGenerator.RemoveRunner(context.WithoutCancel(r.Context()), runnerId); removeErr != nil {
+			logger.Warnf("Failed to remove runner %d of a dropped registration: %v", runnerId, removeErr)
+		}
+
+		if errors.Is(err, trayManager.ErrAlreadyRegistered) {
+			logger.Warnf("Registration refused: %v", err)
+			http.Error(responseWriter, "agent is already registered", http.StatusConflict)
+			return
+		}
+		logger.Errorf("Failed to save registration: %v", err)
+		http.Error(responseWriter, "Failed to save registration", http.StatusInternalServerError)
+		return
+	}
 
 	newAgent := agents.Agent{
 		AgentId:  agentId,
-		RunnerId: int64(jitRunnerConfig.Runner.ID),
+		RunnerId: runnerId,
 		Shutdown: trayType.Shutdown,
 	}
 
@@ -102,11 +127,6 @@ func (h *Handlers) AgentRegister(responseWriter http.ResponseWriter, r *http.Req
 		// Response headers already sent; can only log, not send http.Error
 		logger.Errorf("Failed to encode response: %v", err)
 		return
-	}
-
-	_, err = h.TrayManager.Registered(r.Context(), agentId, int64(jitRunnerConfig.Runner.ID))
-	if err != nil {
-		logger.Errorf("%v", err)
 	}
 
 	logger.Infof("Agent %s registered with runner ID %d", agentId, newAgent.RunnerId)

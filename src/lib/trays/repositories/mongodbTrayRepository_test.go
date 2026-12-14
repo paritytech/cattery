@@ -255,6 +255,75 @@ func TestUpdateStatus(t *testing.T) {
 	}
 }
 
+// TestUpdateStatus_From tests that UpdateStatus with from statuses updates
+// only a tray that is in one of them
+func TestUpdateStatus_From(t *testing.T) {
+	client, collection := setupTestCollection(t)
+	defer client.Disconnect(context.Background())
+
+	repo := NewMongodbTrayRepository()
+	repo.Connect(collection)
+
+	insertTestTrays(t, collection, []*TestTray{createTestTray("test-tray-1", "test-type", trays.TrayStatusCreating, 0)})
+
+	// The tray is creating, so an update allowed from registering only is refused
+	updatedTray, err := repo.UpdateStatus(context.Background(), "test-tray-1", trays.TrayStatusRegistered, 0, 0, 42, "", "", "", trays.TrayStatusRegistering)
+	if err != nil {
+		t.Fatalf("UpdateStatus from a non-matching status failed: %v", err)
+	}
+	if updatedTray != nil {
+		t.Error("Expected nil tray for a non-matching status, got non-nil")
+	}
+
+	savedTray, err := repo.GetById(context.Background(), "test-tray-1")
+	if err != nil {
+		t.Fatalf("GetById failed: %v", err)
+	}
+	if savedTray.Status != trays.TrayStatusCreating {
+		t.Errorf("Expected status to stay %v, got %v", trays.TrayStatusCreating, savedTray.Status)
+	}
+	if savedTray.GitHubRunnerId != 0 {
+		t.Errorf("Expected GitHubRunnerId to stay 0, got %d", savedTray.GitHubRunnerId)
+	}
+
+	// One of several from statuses matches
+	updatedTray, err = repo.UpdateStatus(context.Background(), "test-tray-1", trays.TrayStatusRegistering, 0, 0, 0, "", "", "", trays.TrayStatusCreating, trays.TrayStatusRegistering)
+	if err != nil {
+		t.Fatalf("UpdateStatus from a matching status failed: %v", err)
+	}
+	if updatedTray == nil {
+		t.Fatal("UpdateStatus from a matching status returned nil tray")
+	}
+	if updatedTray.Status != trays.TrayStatusRegistering {
+		t.Errorf("Expected updated status %v, got %v", trays.TrayStatusRegistering, updatedTray.Status)
+	}
+
+	// The same update succeeds once: after it the tray is no longer registering
+	updatedTray, err = repo.UpdateStatus(context.Background(), "test-tray-1", trays.TrayStatusRegistered, 0, 0, 42, "", "", "", trays.TrayStatusRegistering)
+	if err != nil {
+		t.Fatalf("UpdateStatus to registered failed: %v", err)
+	}
+	if updatedTray == nil || updatedTray.GitHubRunnerId != 42 {
+		t.Fatalf("Expected the tray registered as runner 42, got %+v", updatedTray)
+	}
+
+	updatedTray, err = repo.UpdateStatus(context.Background(), "test-tray-1", trays.TrayStatusRegistered, 0, 0, 43, "", "", "", trays.TrayStatusRegistering)
+	if err != nil {
+		t.Fatalf("Second UpdateStatus to registered failed: %v", err)
+	}
+	if updatedTray != nil {
+		t.Error("Expected nil tray for the second update to registered, got non-nil")
+	}
+
+	savedTray, err = repo.GetById(context.Background(), "test-tray-1")
+	if err != nil {
+		t.Fatalf("GetById failed: %v", err)
+	}
+	if savedTray.GitHubRunnerId != 42 {
+		t.Errorf("Expected GitHubRunnerId to stay 42, got %d", savedTray.GitHubRunnerId)
+	}
+}
+
 // TestDelete tests the Delete method
 func TestDelete(t *testing.T) {
 	client, collection := setupTestCollection(t)

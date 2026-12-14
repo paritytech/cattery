@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -704,20 +705,43 @@ func TestAgentRegister_UnknownTray(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "unknown agent")
 }
 
-// stubJitGenerator hands out a fixed JIT config and counts how many it issued.
+// stubJitGenerator hands out a JIT config to every caller, each for a new
+// runner id starting at 42. Unlike GitHub it does not refuse a second runner
+// with the same name, so the tests see what the server alone guarantees.
 type stubJitGenerator struct {
-	issued int
+	mu      sync.Mutex
+	issued  int
+	removed []int64
+	// onGenerate, when set, runs in every GenerateJitRunnerConfig call before
+	// it returns.
+	onGenerate func()
 }
 
 func (s *stubJitGenerator) GenerateJitRunnerConfig(_ context.Context, runnerName string) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	s.mu.Lock()
 	s.issued++
+	runnerId := 41 + s.issued
+	s.mu.Unlock()
+
+	if s.onGenerate != nil {
+		s.onGenerate()
+	}
 	return &scaleset.RunnerScaleSetJitRunnerConfig{
-		Runner:           &scaleset.RunnerReference{ID: 42, Name: runnerName},
+		Runner:           &scaleset.RunnerReference{ID: runnerId, Name: runnerName},
 		EncodedJITConfig: "jit-config",
 	}, nil
 }
 
-func (s *stubJitGenerator) RemoveRunner(_ context.Context, _ int64) error { return nil }
+// RemoveRunner fails on a cancelled context, as a request to GitHub would.
+func (s *stubJitGenerator) RemoveRunner(ctx context.Context, runnerId int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removed = append(s.removed, runnerId)
+	return nil
+}
 
 // A tray gets one runner registration. Its token stays valid for ping and
 // unregister, but must not buy a second JIT config: a job can read the token,
@@ -776,6 +800,141 @@ func TestAgentRegister_RefusedAfterRegistration(t *testing.T) {
 			assert.Equal(t, status, repo.Trays["tray-1"].Status)
 		})
 	}
+}
+
+// registerTestSetup seeds tray-1 as a booting tray of type t1 and serves the
+// register endpoint with the given JIT generator.
+func registerTestSetup(t *testing.T, jit *stubJitGenerator) (*testutil.MockTrayRepository, *http.ServeMux) {
+	t.Helper()
+	config.SetForTest(t, &config.CatteryConfig{
+		TrayTypes: []*config.TrayType{{Name: "t1", Provider: "mock", GitHubOrg: "test-org"}},
+	})
+
+	repo := testutil.NewMockTrayRepository()
+	repo.Trays["tray-1"] = &trays.Tray{
+		Id:           "tray-1",
+		TrayTypeName: "t1",
+		Status:       trays.TrayStatusCreating,
+		TokenHash:    testTokenHash,
+	}
+	h := setupHandlers(repo)
+	h.JitRegistry.Register("t1", jit)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /agent/register/{id}", h.AgentRegister)
+	return repo, mux
+}
+
+// The JIT config is handed out only once the registration is saved. If the
+// save fails the config stays on the server, its runner is removed again, and
+// the agent's retry gets a new one.
+func TestAgentRegister_NoConfigUnlessRegistrationIsSaved(t *testing.T) {
+	jit := &stubJitGenerator{}
+	repo, mux := registerTestSetup(t, jit)
+
+	// The tray repository goes down after the JIT config was generated.
+	jit.onGenerate = func() { repo.UpdateErr = errors.New("mongo unavailable") }
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, agentRequest("GET", "/agent/register/tray-1", nil))
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.NotContains(t, w.Body.String(), "jit-config")
+	assert.Equal(t, []int64{42}, jit.removed, "the runner of the dropped config must be removed")
+	assert.Equal(t, trays.TrayStatusRegistering, repo.Trays["tray-1"].Status)
+
+	// The repository is back: the retry registers the tray.
+	jit.onGenerate = nil
+	repo.UpdateErr = nil
+
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, agentRequest("GET", "/agent/register/tray-1", nil))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp messages.RegisterResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "jit-config", resp.JitConfig)
+	assert.Equal(t, int64(43), resp.Agent.RunnerId)
+	assert.Equal(t, trays.TrayStatusRegistered, repo.Trays["tray-1"].Status)
+	assert.Equal(t, int64(43), repo.Trays["tray-1"].GitHubRunnerId)
+}
+
+// An agent that disconnects while it registers cancels the request, and with
+// it the save of the registration. The runner of the dropped config must be
+// removed all the same, or it keeps the tray's name and no retry can register.
+func TestAgentRegister_RemovesRunnerWhenAgentDisconnects(t *testing.T) {
+	jit := &stubJitGenerator{}
+	repo, mux := registerTestSetup(t, jit)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The agent goes away after the JIT config was generated.
+	jit.onGenerate = func() {
+		cancel()
+		repo.UpdateErr = context.Canceled
+	}
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, agentRequest("GET", "/agent/register/tray-1", nil).WithContext(ctx))
+
+	assert.NotContains(t, w.Body.String(), "jit-config")
+	assert.Equal(t, []int64{42}, jit.removed)
+	assert.Equal(t, trays.TrayStatusRegistering, repo.Trays["tray-1"].Status)
+}
+
+// Requests for one tray that arrive together all get past the status check and
+// all get a JIT config generated. Only one of them may hand its config out.
+func TestAgentRegister_ConcurrentRequestsGetOneConfig(t *testing.T) {
+	const requests = 8
+
+	// Every request waits in the generator until all of them are there, so
+	// none has saved its registration when the others pass the status check.
+	arrived := make(chan struct{}, requests)
+	release := make(chan struct{})
+	jit := &stubJitGenerator{onGenerate: func() {
+		arrived <- struct{}{}
+		<-release
+	}}
+	repo, mux := registerTestSetup(t, jit)
+
+	responses := make([]*httptest.ResponseRecorder, requests)
+	var wg sync.WaitGroup
+	for i := range responses {
+		responses[i] = httptest.NewRecorder()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mux.ServeHTTP(responses[i], agentRequest("GET", "/agent/register/tray-1", nil))
+		}()
+	}
+	for range requests {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("not every request reached the JIT generator")
+		}
+	}
+	close(release)
+	wg.Wait()
+
+	var winner *messages.RegisterResponse
+	for _, w := range responses {
+		if w.Code == http.StatusOK {
+			require.Nil(t, winner, "more than one request got a JIT config")
+			winner = &messages.RegisterResponse{}
+			require.NoError(t, json.NewDecoder(w.Body).Decode(winner))
+			continue
+		}
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.NotContains(t, w.Body.String(), "jit-config")
+	}
+	require.NotNil(t, winner, "no request got a JIT config")
+
+	assert.Equal(t, trays.TrayStatusRegistered, repo.Trays["tray-1"].Status)
+	assert.Equal(t, winner.Agent.RunnerId, repo.Trays["tray-1"].GitHubRunnerId, "the tray must record the runner that was handed out")
+	assert.Len(t, jit.removed, requests-1, "the runners of the dropped configs must be removed")
+	assert.NotContains(t, jit.removed, winner.Agent.RunnerId)
 }
 
 // --- authenticateAgent tests ---

@@ -513,6 +513,54 @@ func TestIntegration_AgentToken(t *testing.T) {
 	assert.Equal(t, trays.TrayStatusRegistered, dbTray.Status)
 }
 
+// Registrations of one tray that arrive together must end with one JIT config
+// handed out and the tray registered, however the requests interleave.
+func TestIntegration_ConcurrentRegister(t *testing.T) {
+	th := setupIntegrationTest(t)
+
+	th.insertTray(t, &trays.Tray{
+		Id:            "test-type-race1",
+		TrayTypeName:  "test-type",
+		ProviderName:  "mock",
+		GitHubOrgName: "test-org",
+		Status:        trays.TrayStatusCreating,
+		StatusChanged: time.Now(),
+		ProviderData:  make(map[string]string),
+	})
+
+	const requests = 16
+	responses := make([]*httptest.ResponseRecorder, requests)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range responses {
+		responses[i] = httptest.NewRecorder()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			th.mux.ServeHTTP(responses[i], agentRequest("GET", "/agent/register/test-type-race1", nil))
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	registered := 0
+	for _, w := range responses {
+		if w.Code == http.StatusOK {
+			registered++
+			continue
+		}
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.NotContains(t, w.Body.String(), "dGVzdC1qaXQtY29uZmln")
+	}
+	assert.Equal(t, 1, registered, "one request must get the JIT config")
+
+	dbTray, err := th.trayRepo.GetById(context.Background(), "test-type-race1")
+	require.NoError(t, err)
+	assert.Equal(t, trays.TrayStatusRegistered, dbTray.Status)
+	assert.Equal(t, int64(42), dbTray.GitHubRunnerId)
+}
+
 func TestIntegration_AgentAuthDisabled(t *testing.T) {
 	th := setupIntegrationTest(t)
 
