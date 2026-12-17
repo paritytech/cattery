@@ -27,6 +27,7 @@ import (
 	"github.com/actions/scaleset"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -195,8 +196,10 @@ func allStatusesThresholds(d time.Duration) map[trays.TrayStatus]time.Duration {
 
 // insertTray inserts a tray directly into MongoDB, preserving the StatusChanged value.
 // (trayRepo.Save overwrites StatusChanged with time.Now(), which breaks stale tray tests.)
+// The tray is given testToken as its agent token, the one agentRequest sends.
 func (th *testHarness) insertTray(t *testing.T, tray *trays.Tray) {
 	t.Helper()
+	tray.TokenHash = testTokenHash
 	_, err := th.db.Collection("trays").InsertOne(context.Background(), tray)
 	require.NoError(t, err)
 }
@@ -219,7 +222,7 @@ func TestIntegration_HappyPath_Register_Ping_Unregister(t *testing.T) {
 	th.insertTray(t, tray)
 
 	// 2. Register agent
-	req := httptest.NewRequest("GET", "/agent/register/test-type-abc123", nil)
+	req := agentRequest("GET", "/agent/register/test-type-abc123", nil)
 	w := httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 
@@ -238,7 +241,7 @@ func TestIntegration_HappyPath_Register_Ping_Unregister(t *testing.T) {
 	assert.Equal(t, int64(42), dbTray.GitHubRunnerId)
 
 	// 3. Ping — tray is recently registered, should not terminate
-	req = httptest.NewRequest("POST", "/agent/ping/test-type-abc123", nil)
+	req = agentRequest("POST", "/agent/ping/test-type-abc123", nil)
 	w = httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 
@@ -254,7 +257,7 @@ func TestIntegration_HappyPath_Register_Ping_Unregister(t *testing.T) {
 		Reason:  messages.UnregisterReasonDone,
 		Message: "job done",
 	})
-	req = httptest.NewRequest("POST", "/agent/unregister/test-type-abc123", bytes.NewReader(unregBody))
+	req = agentRequest("POST", "/agent/unregister/test-type-abc123", bytes.NewReader(unregBody))
 	w = httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 
@@ -282,7 +285,7 @@ func TestIntegration_PingTerminatesStaleAgent(t *testing.T) {
 	th.insertTray(t, tray)
 
 	// Ping should return terminate=true
-	req := httptest.NewRequest("POST", "/agent/ping/test-type-stale1", nil)
+	req := agentRequest("POST", "/agent/ping/test-type-stale1", nil)
 	w := httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 
@@ -309,7 +312,7 @@ func TestIntegration_PingDoesNotTerminateRunningTray(t *testing.T) {
 	}
 	th.insertTray(t, tray)
 
-	req := httptest.NewRequest("POST", "/agent/ping/test-type-running1", nil)
+	req := agentRequest("POST", "/agent/ping/test-type-running1", nil)
 	w := httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 
@@ -340,7 +343,7 @@ func TestIntegration_AgentPreemption(t *testing.T) {
 		Reason:  messages.UnregisterReasonPreempted,
 		Message: "VM preempted",
 	})
-	req := httptest.NewRequest("POST", "/agent/unregister/test-type-preempt1", bytes.NewReader(unregBody))
+	req := agentRequest("POST", "/agent/unregister/test-type-preempt1", bytes.NewReader(unregBody))
 	w := httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 
@@ -368,7 +371,7 @@ func TestIntegration_InterruptSavesRestartRequest(t *testing.T) {
 	}
 	th.insertTray(t, tray)
 
-	req := httptest.NewRequest("POST", "/agent/interrupt/test-type-interrupt1", nil)
+	req := agentRequest("POST", "/agent/interrupt/test-type-interrupt1", nil)
 	w := httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 
@@ -386,7 +389,7 @@ func TestIntegration_InterruptSavesRestartRequest(t *testing.T) {
 func TestIntegration_RegisterUnknownTray(t *testing.T) {
 	th := setupIntegrationTest(t)
 
-	req := httptest.NewRequest("GET", "/agent/register/nonexistent", nil)
+	req := agentRequest("GET", "/agent/register/nonexistent", nil)
 	w := httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 
@@ -426,28 +429,152 @@ func TestIntegration_StaleTrayCleanup(t *testing.T) {
 	assert.Nil(t, dbTray)
 }
 
-func TestIntegration_AuthWithSecret(t *testing.T) {
+// tokenCapturingProvider records the agent token of the tray it deploys, the
+// way a real provider hands it to the machine.
+type tokenCapturingProvider struct {
+	trayId string
+	token  string
+}
+
+func (p *tokenCapturingProvider) GetProviderName() string { return "mock" }
+func (p *tokenCapturingProvider) StartDeploy(_ context.Context, tray *trays.Tray) error {
+	p.trayId = tray.Id
+	p.token = tray.Token
+	return nil
+}
+func (p *tokenCapturingProvider) WaitDeploy(_ context.Context, _ *trays.Tray) error { return nil }
+func (p *tokenCapturingProvider) CleanTray(_ context.Context, _ *trays.Tray) error  { return nil }
+
+type tokenCapturingProviderFactory struct {
+	provider *tokenCapturingProvider
+}
+
+func (f *tokenCapturingProviderFactory) GetProvider(_ string) (providers.TrayProvider, error) {
+	return f.provider, nil
+}
+func (f *tokenCapturingProviderFactory) GetProviderForTray(_ *trays.Tray) (providers.TrayProvider, error) {
+	return f.provider, nil
+}
+
+// The whole token path against real storage: CreateTray gives the provider a
+// token, only its hash is stored, and the endpoints accept that token and
+// nothing else. Registration works once.
+func TestIntegration_AgentToken(t *testing.T) {
+	prov := &tokenCapturingProvider{}
+	th := setupIntegrationTestWithFactory(t, &tokenCapturingProviderFactory{provider: prov})
+
+	require.NoError(t, th.tm.CreateTray(context.Background(), config.Get().TrayTypes[0]))
+	require.NotEmpty(t, prov.token, "the provider must be given the tray's token")
+
+	// Only the hash is stored.
+	var stored bson.M
+	require.NoError(t, th.db.Collection("trays").FindOne(context.Background(), bson.M{"id": prov.trayId}).Decode(&stored))
+	assert.Equal(t, trays.HashToken(prov.token), stored["tokenHash"])
+	assert.NotContains(t, stored, "token")
+	for field, value := range stored {
+		assert.NotEqual(t, prov.token, value, "field %s holds the token", field)
+	}
+
+	send := func(method string, path string, authorization string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		if authorization != "" {
+			req.Header.Set("Authorization", authorization)
+		}
+		w := httptest.NewRecorder()
+		th.mux.ServeHTTP(w, req)
+		return w
+	}
+	registerPath := "/agent/register/" + prov.trayId
+	pingPath := "/agent/ping/" + prov.trayId
+
+	// Without the tray's token nothing is handed out and the tray is untouched.
+	assert.Equal(t, http.StatusUnauthorized, send("GET", registerPath, "").Code)
+	assert.Equal(t, http.StatusUnauthorized, send("GET", registerPath, "Bearer wrong").Code)
+	assert.Equal(t, http.StatusUnauthorized, send("GET", registerPath, "Bearer "+testToken).Code)
+	assert.Equal(t, http.StatusUnauthorized, send("POST", pingPath, "").Code)
+	dbTray, err := th.trayRepo.GetById(context.Background(), prov.trayId)
+	require.NoError(t, err)
+	assert.Equal(t, trays.TrayStatusCreating, dbTray.Status)
+
+	// With it the tray registers.
+	w := send("GET", registerPath, "Bearer "+prov.token)
+	require.Equal(t, http.StatusOK, w.Code)
+	var registerResp messages.RegisterResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&registerResp))
+	assert.NotEmpty(t, registerResp.JitConfig)
+	assert.Equal(t, http.StatusOK, send("POST", pingPath, "Bearer "+prov.token).Code)
+
+	// A second registration is refused and hands out no JIT config.
+	w = send("GET", registerPath, "Bearer "+prov.token)
+	assert.Equal(t, http.StatusConflict, w.Code)
+	assert.NotContains(t, w.Body.String(), registerResp.JitConfig)
+	dbTray, err = th.trayRepo.GetById(context.Background(), prov.trayId)
+	require.NoError(t, err)
+	assert.Equal(t, trays.TrayStatusRegistered, dbTray.Status)
+}
+
+// Registrations of one tray that arrive together must end with one JIT config
+// handed out and the tray registered, however the requests interleave.
+func TestIntegration_ConcurrentRegister(t *testing.T) {
 	th := setupIntegrationTest(t)
 
-	// Override config with a secret
+	th.insertTray(t, &trays.Tray{
+		Id:            "test-type-race1",
+		TrayTypeName:  "test-type",
+		ProviderName:  "mock",
+		GitHubOrgName: "test-org",
+		Status:        trays.TrayStatusCreating,
+		StatusChanged: time.Now(),
+		ProviderData:  make(map[string]string),
+	})
+
+	const requests = 16
+	responses := make([]*httptest.ResponseRecorder, requests)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range responses {
+		responses[i] = httptest.NewRecorder()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			th.mux.ServeHTTP(responses[i], agentRequest("GET", "/agent/register/test-type-race1", nil))
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	registered := 0
+	for _, w := range responses {
+		if w.Code == http.StatusOK {
+			registered++
+			continue
+		}
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.NotContains(t, w.Body.String(), "dGVzdC1qaXQtY29uZmln")
+	}
+	assert.Equal(t, 1, registered, "one request must get the JIT config")
+
+	dbTray, err := th.trayRepo.GetById(context.Background(), "test-type-race1")
+	require.NoError(t, err)
+	assert.Equal(t, trays.TrayStatusRegistered, dbTray.Status)
+	assert.Equal(t, int64(42), dbTray.GitHubRunnerId)
+}
+
+func TestIntegration_AgentAuthDisabled(t *testing.T) {
+	th := setupIntegrationTest(t)
+
+	off := false
 	config.SetForTest(t, &config.CatteryConfig{
 		Server: config.ServerConfig{
-			AgentSecret:   "test-secret",
+			AgentAuth:     &off,
 			AdvertiseUrl:  "http://localhost:0",
 			ListenAddress: ":0",
 		},
-		TrayTypes: []*config.TrayType{
-			{
-				Name:      "test-type",
-				Provider:  "mock",
-				GitHubOrg: "test-org",
-				MaxTrays:  10,
-				RunnerGroupId: 1,
-			},
-		},
+		TrayTypes: config.Get().TrayTypes,
 	})
 
-	tray := &trays.Tray{
+	th.insertTray(t, &trays.Tray{
 		Id:            "test-type-auth1",
 		TrayTypeName:  "test-type",
 		ProviderName:  "mock",
@@ -455,26 +582,10 @@ func TestIntegration_AuthWithSecret(t *testing.T) {
 		Status:        trays.TrayStatusRunning,
 		StatusChanged: time.Now(),
 		ProviderData:  make(map[string]string),
-	}
-	th.insertTray(t, tray)
+	})
 
-	// Request without token — should fail
 	req := httptest.NewRequest("POST", "/agent/ping/test-type-auth1", nil)
 	w := httptest.NewRecorder()
-	th.mux.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusUnauthorized, w.Code)
-
-	// Request with wrong token — should fail
-	req = httptest.NewRequest("POST", "/agent/ping/test-type-auth1", nil)
-	req.Header.Set("Authorization", "Bearer wrong")
-	w = httptest.NewRecorder()
-	th.mux.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusUnauthorized, w.Code)
-
-	// Request with correct token — should succeed
-	req = httptest.NewRequest("POST", "/agent/ping/test-type-auth1", nil)
-	req.Header.Set("Authorization", "Bearer test-secret")
-	w = httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
 }
@@ -498,13 +609,13 @@ func TestIntegration_DoubleUnregister(t *testing.T) {
 	})
 
 	// First unregister — should succeed
-	req := httptest.NewRequest("POST", "/agent/unregister/test-type-double1", bytes.NewReader(unregBody))
+	req := agentRequest("POST", "/agent/unregister/test-type-double1", bytes.NewReader(unregBody))
 	w := httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	// Second unregister — tray gone, should get 404
-	req = httptest.NewRequest("POST", fmt.Sprintf("/agent/unregister/test-type-double1"), bytes.NewReader(unregBody))
+	req = agentRequest("POST", fmt.Sprintf("/agent/unregister/test-type-double1"), bytes.NewReader(unregBody))
 	w = httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusNotFound, w.Code)
@@ -587,10 +698,15 @@ type gatedProvider struct {
 
 	mu      sync.Mutex
 	cleaned []string
+
+	// token is the deployed tray's agent token. It is written before
+	// startEntered is closed, so it can be read once that channel is.
+	token string
 }
 
 func (p *gatedProvider) GetProviderName() string { return "mock" }
 func (p *gatedProvider) StartDeploy(_ context.Context, tray *trays.Tray) error {
+	p.token = tray.Token
 	close(p.startEntered)
 	<-p.startRelease
 	tray.ProviderData["zone"] = "us-east-1"
@@ -646,6 +762,7 @@ func TestIntegration_CreateTray_ConcurrentUnregister(t *testing.T) {
 		Reason: messages.UnregisterReasonDone,
 	})
 	req := httptest.NewRequest("POST", "/agent/unregister/"+trayId, bytes.NewReader(unregBody))
+	req.Header.Set("Authorization", "Bearer "+prov.token)
 	w := httptest.NewRecorder()
 	th.mux.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code, "unregister must succeed even mid-deploy")

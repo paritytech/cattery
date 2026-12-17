@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // --- Mock provider ---
@@ -592,7 +593,42 @@ func TestRegistering_NotFound(t *testing.T) {
 
 	tray, err := tm.Registering(context.Background(), "nonexistent")
 	assert.Error(t, err)
+	assert.NotErrorIs(t, err, ErrAlreadyRegistered)
 	assert.Nil(t, tray)
+}
+
+// A tray registers once. It may ask again while it is still registering (its
+// first attempt failed before a JIT config was handed out), but not after.
+func TestRegistering_OnlyBeforeRegistration(t *testing.T) {
+	tests := []struct {
+		status  trays.TrayStatus
+		allowed bool
+	}{
+		{trays.TrayStatusCreating, true},
+		{trays.TrayStatusRegistering, true},
+		{trays.TrayStatusRegistered, false},
+		{trays.TrayStatusRunning, false},
+		{trays.TrayStatusDeleting, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.status.String(), func(t *testing.T) {
+			repo := testutil.NewMockTrayRepository()
+			repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: tc.status}
+			tm := newTestManager(repo, &mockProviderFactory{})
+
+			tray, err := tm.Registering(context.Background(), "tray-1")
+
+			if tc.allowed {
+				require.NoError(t, err)
+				assert.Equal(t, trays.TrayStatusRegistering, tray.Status)
+				return
+			}
+			assert.ErrorIs(t, err, ErrAlreadyRegistered)
+			assert.Nil(t, tray)
+			assert.Equal(t, tc.status, repo.Trays["tray-1"].Status, "a refused registration must leave the tray untouched")
+		})
+	}
 }
 
 func TestRegistered(t *testing.T) {
@@ -604,6 +640,58 @@ func TestRegistered(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, trays.TrayStatusRegistered, tray.Status)
 	assert.Equal(t, int64(42), tray.GitHubRunnerId)
+}
+
+func TestRegistered_NotFound(t *testing.T) {
+	repo := testutil.NewMockTrayRepository()
+	tm := newTestManager(repo, &mockProviderFactory{})
+
+	tray, err := tm.Registered(context.Background(), "nonexistent", 42)
+	assert.Error(t, err)
+	assert.NotErrorIs(t, err, ErrAlreadyRegistered)
+	assert.Nil(t, tray)
+}
+
+// Two requests for one tray can both get past Registering. Only the first to
+// record its registration may hand out a JIT config; the other is refused and
+// must not replace the runner id the first one recorded.
+func TestRegistered_OnlyOnce(t *testing.T) {
+	repo := testutil.NewMockTrayRepository()
+	repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: trays.TrayStatusCreating}
+	tm := newTestManager(repo, &mockProviderFactory{})
+
+	_, err := tm.Registering(context.Background(), "tray-1")
+	require.NoError(t, err)
+	_, err = tm.Registering(context.Background(), "tray-1")
+	require.NoError(t, err)
+
+	_, err = tm.Registered(context.Background(), "tray-1", 42)
+	require.NoError(t, err)
+
+	tray, err := tm.Registered(context.Background(), "tray-1", 43)
+	assert.ErrorIs(t, err, ErrAlreadyRegistered)
+	assert.Nil(t, tray)
+	assert.Equal(t, trays.TrayStatusRegistered, repo.Trays["tray-1"].Status)
+	assert.Equal(t, int64(42), repo.Trays["tray-1"].GitHubRunnerId)
+}
+
+// Registered completes a registration that Registering started, and nothing
+// else: it must not bring back a tray that is being deleted.
+func TestRegistered_OnlyFromRegistering(t *testing.T) {
+	for _, status := range []trays.TrayStatus{trays.TrayStatusCreating, trays.TrayStatusRegistered, trays.TrayStatusRunning, trays.TrayStatusDeleting} {
+		t.Run(status.String(), func(t *testing.T) {
+			repo := testutil.NewMockTrayRepository()
+			repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: status}
+			tm := newTestManager(repo, &mockProviderFactory{})
+
+			tray, err := tm.Registered(context.Background(), "tray-1", 42)
+
+			assert.ErrorIs(t, err, ErrAlreadyRegistered)
+			assert.Nil(t, tray)
+			assert.Equal(t, status, repo.Trays["tray-1"].Status)
+			assert.Zero(t, repo.Trays["tray-1"].GitHubRunnerId)
+		})
+	}
 }
 
 func TestSetJob(t *testing.T) {

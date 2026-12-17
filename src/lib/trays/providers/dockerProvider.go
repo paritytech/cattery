@@ -52,9 +52,10 @@ func (d *DockerProvider) StartDeploy(ctx context.Context, tray *trays.Tray) erro
 		"--add-host=host.docker.internal:host-gateway",
 		"--name", containerName,
 		image,
-		"/action-runner/cattery/cattery", "agent", "-i", tray.Id, "-s", serverUrl, "--runner-folder", "/action-runner")
+		"/action-runner/cattery/cattery", "agent", "-i", tray.Id, "-s", serverUrl, "--token", tray.Token, "--runner-folder", "/action-runner")
 
-	d.logger.Info("Running docker command: ", dockerCommand.String())
+	// The command line carries the tray's agent token, so it is not logged.
+	d.logger.Infof("Starting docker container %s from image %s", containerName, image)
 	err := dockerCommand.Run()
 
 	if err != nil {

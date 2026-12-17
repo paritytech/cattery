@@ -94,7 +94,12 @@ func (m *MongodbTrayRepository) Save(ctx context.Context, tray *trays.Tray) erro
 	return err
 }
 
-func (m *MongodbTrayRepository) UpdateStatus(ctx context.Context, trayId string, status trays.TrayStatus, jobRunId int64, workflowRunId int64, ghRunnerId int64, repository string, jobName string, workflowName string) (*trays.Tray, error) {
+func (m *MongodbTrayRepository) UpdateStatus(ctx context.Context, trayId string, status trays.TrayStatus, jobRunId int64, workflowRunId int64, ghRunnerId int64, repository string, jobName string, workflowName string, from ...trays.TrayStatus) (*trays.Tray, error) {
+	filter := bson.M{"id": trayId}
+	if len(from) > 0 {
+		filter["status"] = bson.M{"$in": from}
+	}
+
 	setQuery := bson.M{"status": status, "statusChanged": time.Now().UTC()}
 
 	if jobRunId != 0 {
@@ -118,7 +123,7 @@ func (m *MongodbTrayRepository) UpdateStatus(ctx context.Context, trayId string,
 
 	dbResult := m.collection.FindOneAndUpdate(
 		ctx,
-		bson.M{"id": trayId},
+		filter,
 		bson.M{"$set": setQuery},
 		options.FindOneAndUpdate().SetReturnDocument(options.After))
 

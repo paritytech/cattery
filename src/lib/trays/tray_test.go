@@ -2,11 +2,14 @@ package trays
 
 import (
 	"cattery/lib/config"
+	"encoding/hex"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestTrayStatusString(t *testing.T) {
@@ -94,6 +97,51 @@ func TestNewTrayIdIsUnique(t *testing.T) {
 	tray2, _ := NewTray(trayType)
 
 	assert.NotEqual(t, tray1.Id, tray2.Id)
+}
+
+func TestNewTrayToken(t *testing.T) {
+	trayType := config.TrayType{Name: "test-type", Provider: "docker", GitHubOrg: "test-org"}
+
+	tray1, err := NewTray(trayType)
+	require.NoError(t, err)
+	tray2, err := NewTray(trayType)
+	require.NoError(t, err)
+
+	// 32 random bytes, hex encoded.
+	assert.Len(t, tray1.Token, 64)
+	_, err = hex.DecodeString(tray1.Token)
+	assert.NoError(t, err, "token must be valid hex")
+	assert.NotEqual(t, tray1.Token, tray2.Token)
+
+	// Only the hash is meant to be stored.
+	assert.Equal(t, HashToken(tray1.Token), tray1.TokenHash)
+	assert.NotEqual(t, tray1.Token, tray1.TokenHash)
+
+	assert.True(t, tray1.CheckToken(tray1.Token))
+	assert.False(t, tray1.CheckToken(tray2.Token), "another tray's token must be refused")
+	assert.False(t, tray1.CheckToken(""))
+}
+
+func TestTokenIsNotPersisted(t *testing.T) {
+	tray, err := NewTray(config.TrayType{Name: "test-type"})
+	require.NoError(t, err)
+
+	raw, err := bson.Marshal(tray)
+	require.NoError(t, err)
+	var stored Tray
+	require.NoError(t, bson.Unmarshal(raw, &stored))
+
+	assert.Empty(t, stored.Token)
+	assert.Equal(t, tray.TokenHash, stored.TokenHash)
+	assert.NotContains(t, string(raw), tray.Token)
+	assert.True(t, stored.CheckToken(tray.Token), "a tray read back must still accept its token")
+}
+
+func TestCheckToken_TrayWithoutHashAcceptsNothing(t *testing.T) {
+	tray := &Tray{Id: "legacy"}
+
+	assert.False(t, tray.CheckToken(""))
+	assert.False(t, tray.CheckToken("anything"))
 }
 
 func TestTrayString(t *testing.T) {

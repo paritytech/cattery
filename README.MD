@@ -122,8 +122,11 @@ trayTypes:
 ./cattery agent \
   --runner-folder /path/to/actions-runner \
   --server-url http://cattery-server:5137 \
-  --agent-id <tray-id>
+  --agent-id <tray-id> \
+  --token <agent-token>
 ```
+
+The id and the token are issued by the server for each tray and handed to the machine by the provider. See [Agent authorization](docs/configuration.md#agent-authorization).
 
 ## Install with Helm
 

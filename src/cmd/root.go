@@ -49,6 +49,14 @@ func init() {
 		"ID of the agent",
 	)
 	agentCmd.MarkFlagRequired("agent-id")
+
+	agentCmd.Flags().StringVarP(
+		&agent.Token,
+		"token",
+		"t",
+		"",
+		"Agent token the server issued for this tray",
+	)
 }
 
 func Execute() {

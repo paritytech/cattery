@@ -2,7 +2,7 @@
 #   docker build -t cattery-runner-tiny:latest -f examples/Dockerfile-cattery-tiny .
 #
 # The docker provider starts the container with
-#   /action-runner/cattery/cattery agent -i <tray-id> -s <advertiseUrl> --runner-folder /action-runner
+#   /action-runner/cattery/cattery agent -i <tray-id> -s <advertiseUrl> --token <agent-token> --runner-folder /action-runner
 # so the agent binary and the GitHub Actions runner must live at those paths.
 
 ARG GO_VERSION=1.26

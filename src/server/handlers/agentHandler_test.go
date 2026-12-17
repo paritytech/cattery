@@ -16,15 +16,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/actions/scaleset"
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,6 +91,21 @@ func (m *mockRestarterRepository) GetAllPendingRestartRequests(_ context.Context
 
 var _ restarterRepo.RestarterRepository = (*mockRestarterRepository)(nil)
 
+// --- Agent token helpers ---
+
+// testToken is the agent token of the trays these tests seed with
+// testTokenHash. agentRequest sends it, so the handlers under test run with
+// the tray token check on, as they do by default.
+const testToken = "test-token"
+
+var testTokenHash = trays.HashToken(testToken)
+
+func agentRequest(method string, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	return req
+}
+
 // --- Helper to create test handlers ---
 
 func setupHandlers(repo *testutil.MockTrayRepository) *Handlers {
@@ -126,7 +144,7 @@ func TestAgentPing_TrayNotFound(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
 
-	req := httptest.NewRequest("POST", "/agent/nonexistent/ping", nil)
+	req := agentRequest("POST", "/agent/nonexistent/ping", nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -137,6 +155,7 @@ func TestAgentPing_TrayNotFound(t *testing.T) {
 func TestAgentPing_TrayRunning(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:     testTokenHash,
 		Id:            "tray-1",
 		Status:        trays.TrayStatusRunning,
 		StatusChanged: time.Now(),
@@ -146,7 +165,7 @@ func TestAgentPing_TrayRunning(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
 
-	req := httptest.NewRequest("POST", "/agent/tray-1/ping", nil)
+	req := agentRequest("POST", "/agent/tray-1/ping", nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -161,6 +180,7 @@ func TestAgentPing_TrayRunning(t *testing.T) {
 func TestAgentPing_StaleNonRunningTray(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:     testTokenHash,
 		Id:            "tray-1",
 		Status:        trays.TrayStatusRegistered,
 		StatusChanged: time.Now().Add(-20 * time.Minute),
@@ -170,7 +190,7 @@ func TestAgentPing_StaleNonRunningTray(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
 
-	req := httptest.NewRequest("POST", "/agent/tray-1/ping", nil)
+	req := agentRequest("POST", "/agent/tray-1/ping", nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -186,6 +206,7 @@ func TestAgentPing_StaleNonRunningTray(t *testing.T) {
 func TestAgentPing_RecentNonRunningTray(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:     testTokenHash,
 		Id:            "tray-1",
 		Status:        trays.TrayStatusRegistered,
 		StatusChanged: time.Now(),
@@ -195,7 +216,7 @@ func TestAgentPing_RecentNonRunningTray(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
 
-	req := httptest.NewRequest("POST", "/agent/tray-1/ping", nil)
+	req := agentRequest("POST", "/agent/tray-1/ping", nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -235,6 +256,7 @@ func TestAgentPing_StaleRegisteredTray_ChecksRunner(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := testutil.NewMockTrayRepository()
 			repo.Trays["tray-1"] = &trays.Tray{
+				TokenHash:      testTokenHash,
 				Id:             "tray-1",
 				TrayTypeName:   "t1",
 				GitHubRunnerId: 99,
@@ -248,7 +270,7 @@ func TestAgentPing_StaleRegisteredTray_ChecksRunner(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
 
-			req := httptest.NewRequest("POST", "/agent/tray-1/ping", nil)
+			req := agentRequest("POST", "/agent/tray-1/ping", nil)
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, req)
 
@@ -277,7 +299,7 @@ func TestAgentUnregister_TrayNotFound(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/{id}/unregister", h.AgentUnregister)
 
-	req := httptest.NewRequest("POST", "/agent/nonexistent/unregister", nil)
+	req := agentRequest("POST", "/agent/nonexistent/unregister", nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -286,13 +308,13 @@ func TestAgentUnregister_TrayNotFound(t *testing.T) {
 
 func TestAgentUnregister_InvalidBody(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
-	repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: trays.TrayStatusRunning}
+	repo.Trays["tray-1"] = &trays.Tray{TokenHash: testTokenHash, Id: "tray-1", Status: trays.TrayStatusRunning}
 	h := setupHandlers(repo)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/{id}/unregister", h.AgentUnregister)
 
-	req := httptest.NewRequest("POST", "/agent/tray-1/unregister", bytes.NewBufferString("not json"))
+	req := agentRequest("POST", "/agent/tray-1/unregister", bytes.NewBufferString("not json"))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -302,6 +324,7 @@ func TestAgentUnregister_InvalidBody(t *testing.T) {
 func TestAgentUnregister_OversizedBodyHasNoEffect(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:     testTokenHash,
 		Id:            "tray-1",
 		Status:        trays.TrayStatusRunning,
 		WorkflowRunId: 123,
@@ -320,7 +343,7 @@ func TestAgentUnregister_OversizedBodyHasNoEffect(t *testing.T) {
 		Reason:  messages.UnregisterReasonPreempted,
 		Message: strings.Repeat("a", 2<<20),
 	})
-	req := httptest.NewRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
+	req := agentRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -332,6 +355,7 @@ func TestAgentUnregister_OversizedBodyHasNoEffect(t *testing.T) {
 func TestAgentUnregister_Success_RowDeleted(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:    testTokenHash,
 		Id:           "tray-1",
 		Status:       trays.TrayStatusRunning,
 		ProviderData: map[string]string{},
@@ -342,7 +366,7 @@ func TestAgentUnregister_Success_RowDeleted(t *testing.T) {
 	mux.HandleFunc("POST /agent/{id}/unregister", h.AgentUnregister)
 
 	body, _ := json.Marshal(messages.UnregisterRequest{Reason: messages.UnregisterReasonDone})
-	req := httptest.NewRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
+	req := agentRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -358,6 +382,7 @@ func TestAgentUnregister_Returns200_EvenWhenCleanupFails(t *testing.T) {
 	// unregister on error.
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:    testTokenHash,
 		Id:           "tray-1",
 		Status:       trays.TrayStatusRunning,
 		ProviderData: map[string]string{},
@@ -370,7 +395,7 @@ func TestAgentUnregister_Returns200_EvenWhenCleanupFails(t *testing.T) {
 	mux.HandleFunc("POST /agent/{id}/unregister", h.AgentUnregister)
 
 	body, _ := json.Marshal(messages.UnregisterRequest{Reason: messages.UnregisterReasonDone})
-	req := httptest.NewRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
+	req := agentRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -389,7 +414,7 @@ func TestAgentInterrupt_TrayNotFound(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/{id}/interrupt", h.AgentInterrupt)
 
-	req := httptest.NewRequest("POST", "/agent/nonexistent/interrupt", nil)
+	req := agentRequest("POST", "/agent/nonexistent/interrupt", nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -399,6 +424,7 @@ func TestAgentInterrupt_TrayNotFound(t *testing.T) {
 func TestAgentInterrupt_Success(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:     testTokenHash,
 		Id:            "tray-1",
 		WorkflowRunId: 123,
 		GitHubOrgName: "test-org",
@@ -410,7 +436,7 @@ func TestAgentInterrupt_Success(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/{id}/interrupt", h.AgentInterrupt)
 
-	req := httptest.NewRequest("POST", "/agent/tray-1/interrupt", nil)
+	req := agentRequest("POST", "/agent/tray-1/interrupt", nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -422,6 +448,7 @@ func TestAgentInterrupt_Success(t *testing.T) {
 func TestAgentInterrupt_IdleTraySkipsRequest(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:     testTokenHash,
 		Id:            "tray-1",
 		GitHubOrgName: "test-org",
 		Repository:    "test-org/repo",
@@ -433,7 +460,7 @@ func TestAgentInterrupt_IdleTraySkipsRequest(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/{id}/interrupt", h.AgentInterrupt)
 
-	req := httptest.NewRequest("POST", "/agent/tray-1/interrupt", nil)
+	req := agentRequest("POST", "/agent/tray-1/interrupt", nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -444,6 +471,7 @@ func TestAgentInterrupt_IdleTraySkipsRequest(t *testing.T) {
 func TestAgentUnregister_PreemptedRequestsRestart(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:     testTokenHash,
 		Id:            "tray-1",
 		Status:        trays.TrayStatusRunning,
 		WorkflowRunId: 123,
@@ -458,7 +486,7 @@ func TestAgentUnregister_PreemptedRequestsRestart(t *testing.T) {
 	mux.HandleFunc("POST /agent/{id}/unregister", h.AgentUnregister)
 
 	body, _ := json.Marshal(messages.UnregisterRequest{Reason: messages.UnregisterReasonPreempted})
-	req := httptest.NewRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
+	req := agentRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -472,6 +500,7 @@ func TestAgentUnregister_PreemptedRequestsRestart(t *testing.T) {
 func TestAgentUnregister_PreemptedIdleTraySkipsRestart(t *testing.T) {
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:    testTokenHash,
 		Id:           "tray-1",
 		Status:       trays.TrayStatusRunning,
 		ProviderData: map[string]string{},
@@ -483,7 +512,7 @@ func TestAgentUnregister_PreemptedIdleTraySkipsRestart(t *testing.T) {
 	mux.HandleFunc("POST /agent/{id}/unregister", h.AgentUnregister)
 
 	body, _ := json.Marshal(messages.UnregisterRequest{Reason: messages.UnregisterReasonPreempted})
-	req := httptest.NewRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
+	req := agentRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -497,6 +526,7 @@ func TestAgentUnregister_SigTermWithJobRequestsRestart(t *testing.T) {
 	// 2026-09-09): the job is lost either way, so it must be re-run.
 	repo := testutil.NewMockTrayRepository()
 	repo.Trays["tray-1"] = &trays.Tray{
+		TokenHash:     testTokenHash,
 		Id:            "tray-1",
 		Status:        trays.TrayStatusRunning,
 		WorkflowRunId: 123,
@@ -511,7 +541,7 @@ func TestAgentUnregister_SigTermWithJobRequestsRestart(t *testing.T) {
 	mux.HandleFunc("POST /agent/{id}/unregister", h.AgentUnregister)
 
 	body, _ := json.Marshal(messages.UnregisterRequest{Reason: messages.UnregisterReasonSigTerm})
-	req := httptest.NewRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
+	req := agentRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -530,6 +560,7 @@ func TestAgentUnregister_OtherReasonsDoNotRequestRestart(t *testing.T) {
 
 	for _, reason := range []messages.UnregisterReason{messages.UnregisterReasonDone, messages.UnregisterReasonControllerKill, messages.UnregisterReasonUnknown} {
 		repo.Trays["tray-1"] = &trays.Tray{
+			TokenHash:     testTokenHash,
 			Id:            "tray-1",
 			Status:        trays.TrayStatusRunning,
 			WorkflowRunId: 123,
@@ -538,7 +569,7 @@ func TestAgentUnregister_OtherReasonsDoNotRequestRestart(t *testing.T) {
 			ProviderData:  map[string]string{},
 		}
 		body, _ := json.Marshal(messages.UnregisterRequest{Reason: reason})
-		req := httptest.NewRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
+		req := agentRequest("POST", "/agent/tray-1/unregister", bytes.NewReader(body))
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, req)
 
@@ -666,7 +697,7 @@ func TestAgentRegister_UnknownTray(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /agent/register/{id}", h.AgentRegister)
 
-	req := httptest.NewRequest("GET", "/agent/register/nonexistent", nil)
+	req := agentRequest("GET", "/agent/register/nonexistent", nil)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -674,90 +705,370 @@ func TestAgentRegister_UnknownTray(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "unknown agent")
 }
 
+// stubJitGenerator hands out a JIT config to every caller, each for a new
+// runner id starting at 42. Unlike GitHub it does not refuse a second runner
+// with the same name, so the tests see what the server alone guarantees.
+type stubJitGenerator struct {
+	mu      sync.Mutex
+	issued  int
+	removed []int64
+	// onGenerate, when set, runs in every GenerateJitRunnerConfig call before
+	// it returns.
+	onGenerate func()
+}
+
+func (s *stubJitGenerator) GenerateJitRunnerConfig(_ context.Context, runnerName string) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	s.mu.Lock()
+	s.issued++
+	runnerId := 41 + s.issued
+	s.mu.Unlock()
+
+	if s.onGenerate != nil {
+		s.onGenerate()
+	}
+	return &scaleset.RunnerScaleSetJitRunnerConfig{
+		Runner:           &scaleset.RunnerReference{ID: runnerId, Name: runnerName},
+		EncodedJITConfig: "jit-config",
+	}, nil
+}
+
+// RemoveRunner fails on a cancelled context, as a request to GitHub would.
+func (s *stubJitGenerator) RemoveRunner(ctx context.Context, runnerId int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removed = append(s.removed, runnerId)
+	return nil
+}
+
+// A tray gets one runner registration. Its token stays valid for ping and
+// unregister, but must not buy a second JIT config: a job can read the token,
+// and with a second registration it could run a runner of its own.
+func TestAgentRegister_OnlyOnce(t *testing.T) {
+	config.SetForTest(t, &config.CatteryConfig{
+		TrayTypes: []*config.TrayType{{Name: "t1", Provider: "mock", GitHubOrg: "test-org"}},
+	})
+
+	repo := testutil.NewMockTrayRepository()
+	repo.Trays["tray-1"] = &trays.Tray{
+		Id:           "tray-1",
+		TrayTypeName: "t1",
+		Status:       trays.TrayStatusCreating,
+		TokenHash:    testTokenHash,
+	}
+	jit := &stubJitGenerator{}
+	h := setupHandlers(repo)
+	h.JitRegistry.Register("t1", jit)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /agent/register/{id}", h.AgentRegister)
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, agentRequest("GET", "/agent/register/tray-1", nil))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var first messages.RegisterResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&first))
+	assert.Equal(t, "jit-config", first.JitConfig)
+	assert.Equal(t, trays.TrayStatusRegistered, repo.Trays["tray-1"].Status)
+
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, agentRequest("GET", "/agent/register/tray-1", nil))
+
+	assert.Equal(t, http.StatusConflict, w.Code)
+	assert.NotContains(t, w.Body.String(), "jit-config")
+	assert.Equal(t, 1, jit.issued, "no second JIT config may be generated")
+	assert.Equal(t, trays.TrayStatusRegistered, repo.Trays["tray-1"].Status, "a refused registration must leave the tray untouched")
+}
+
+func TestAgentRegister_RefusedAfterRegistration(t *testing.T) {
+	for _, status := range []trays.TrayStatus{trays.TrayStatusRegistered, trays.TrayStatusRunning, trays.TrayStatusDeleting} {
+		t.Run(status.String(), func(t *testing.T) {
+			repo := testutil.NewMockTrayRepository()
+			repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: status, TokenHash: testTokenHash}
+			h := setupHandlers(repo)
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /agent/register/{id}", h.AgentRegister)
+
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, agentRequest("GET", "/agent/register/tray-1", nil))
+
+			assert.Equal(t, http.StatusConflict, w.Code)
+			assert.Equal(t, status, repo.Trays["tray-1"].Status)
+		})
+	}
+}
+
+// registerTestSetup seeds tray-1 as a booting tray of type t1 and serves the
+// register endpoint with the given JIT generator.
+func registerTestSetup(t *testing.T, jit *stubJitGenerator) (*testutil.MockTrayRepository, *http.ServeMux) {
+	t.Helper()
+	config.SetForTest(t, &config.CatteryConfig{
+		TrayTypes: []*config.TrayType{{Name: "t1", Provider: "mock", GitHubOrg: "test-org"}},
+	})
+
+	repo := testutil.NewMockTrayRepository()
+	repo.Trays["tray-1"] = &trays.Tray{
+		Id:           "tray-1",
+		TrayTypeName: "t1",
+		Status:       trays.TrayStatusCreating,
+		TokenHash:    testTokenHash,
+	}
+	h := setupHandlers(repo)
+	h.JitRegistry.Register("t1", jit)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /agent/register/{id}", h.AgentRegister)
+	return repo, mux
+}
+
+// The JIT config is handed out only once the registration is saved. If the
+// save fails the config stays on the server, its runner is removed again, and
+// the agent's retry gets a new one.
+func TestAgentRegister_NoConfigUnlessRegistrationIsSaved(t *testing.T) {
+	jit := &stubJitGenerator{}
+	repo, mux := registerTestSetup(t, jit)
+
+	// The tray repository goes down after the JIT config was generated.
+	jit.onGenerate = func() { repo.UpdateErr = errors.New("mongo unavailable") }
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, agentRequest("GET", "/agent/register/tray-1", nil))
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.NotContains(t, w.Body.String(), "jit-config")
+	assert.Equal(t, []int64{42}, jit.removed, "the runner of the dropped config must be removed")
+	assert.Equal(t, trays.TrayStatusRegistering, repo.Trays["tray-1"].Status)
+
+	// The repository is back: the retry registers the tray.
+	jit.onGenerate = nil
+	repo.UpdateErr = nil
+
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, agentRequest("GET", "/agent/register/tray-1", nil))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp messages.RegisterResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+	assert.Equal(t, "jit-config", resp.JitConfig)
+	assert.Equal(t, int64(43), resp.Agent.RunnerId)
+	assert.Equal(t, trays.TrayStatusRegistered, repo.Trays["tray-1"].Status)
+	assert.Equal(t, int64(43), repo.Trays["tray-1"].GitHubRunnerId)
+}
+
+// An agent that disconnects while it registers cancels the request, and with
+// it the save of the registration. The runner of the dropped config must be
+// removed all the same, or it keeps the tray's name and no retry can register.
+func TestAgentRegister_RemovesRunnerWhenAgentDisconnects(t *testing.T) {
+	jit := &stubJitGenerator{}
+	repo, mux := registerTestSetup(t, jit)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The agent goes away after the JIT config was generated.
+	jit.onGenerate = func() {
+		cancel()
+		repo.UpdateErr = context.Canceled
+	}
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, agentRequest("GET", "/agent/register/tray-1", nil).WithContext(ctx))
+
+	assert.NotContains(t, w.Body.String(), "jit-config")
+	assert.Equal(t, []int64{42}, jit.removed)
+	assert.Equal(t, trays.TrayStatusRegistering, repo.Trays["tray-1"].Status)
+}
+
+// Requests for one tray that arrive together all get past the status check and
+// all get a JIT config generated. Only one of them may hand its config out.
+func TestAgentRegister_ConcurrentRequestsGetOneConfig(t *testing.T) {
+	const requests = 8
+
+	// Every request waits in the generator until all of them are there, so
+	// none has saved its registration when the others pass the status check.
+	arrived := make(chan struct{}, requests)
+	release := make(chan struct{})
+	jit := &stubJitGenerator{onGenerate: func() {
+		arrived <- struct{}{}
+		<-release
+	}}
+	repo, mux := registerTestSetup(t, jit)
+
+	responses := make([]*httptest.ResponseRecorder, requests)
+	var wg sync.WaitGroup
+	for i := range responses {
+		responses[i] = httptest.NewRecorder()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mux.ServeHTTP(responses[i], agentRequest("GET", "/agent/register/tray-1", nil))
+		}()
+	}
+	for range requests {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("not every request reached the JIT generator")
+		}
+	}
+	close(release)
+	wg.Wait()
+
+	var winner *messages.RegisterResponse
+	for _, w := range responses {
+		if w.Code == http.StatusOK {
+			require.Nil(t, winner, "more than one request got a JIT config")
+			winner = &messages.RegisterResponse{}
+			require.NoError(t, json.NewDecoder(w.Body).Decode(winner))
+			continue
+		}
+		assert.Equal(t, http.StatusConflict, w.Code)
+		assert.NotContains(t, w.Body.String(), "jit-config")
+	}
+	require.NotNil(t, winner, "no request got a JIT config")
+
+	assert.Equal(t, trays.TrayStatusRegistered, repo.Trays["tray-1"].Status)
+	assert.Equal(t, winner.Agent.RunnerId, repo.Trays["tray-1"].GitHubRunnerId, "the tray must record the runner that was handed out")
+	assert.Len(t, jit.removed, requests-1, "the runners of the dropped configs must be removed")
+	assert.NotContains(t, jit.removed, winner.Agent.RunnerId)
+}
+
 // --- authenticateAgent tests ---
 
-func TestAuthenticateAgent_NoSecretAndTrayExists(t *testing.T) {
-	repo := testutil.NewMockTrayRepository()
-	repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1"}
-	h := setupHandlers(repo)
-
+// agentTestMux serves the agent endpoints under their production routes.
+func agentTestMux(h *Handlers) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
-
-	req := httptest.NewRequest("POST", "/agent/tray-1/ping", nil)
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
+	mux.HandleFunc("GET /agent/register/{id}", h.AgentRegister)
+	mux.HandleFunc("POST /agent/unregister/{id}", h.AgentUnregister)
+	mux.HandleFunc("POST /agent/ping/{id}", h.AgentPing)
+	mux.HandleFunc("POST /agent/interrupt/{id}", h.AgentInterrupt)
+	return mux
 }
 
-func TestAuthenticateAgent_NoSecretAndTrayMissing(t *testing.T) {
-	repo := testutil.NewMockTrayRepository()
-	h := setupHandlers(repo)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
-
-	req := httptest.NewRequest("POST", "/agent/nonexistent/ping", nil)
+// pingAs pings trayId with the given Authorization header ("" sends none) and
+// returns the response status.
+func pingAs(h *Handlers, trayId string, authorization string) int {
+	req := httptest.NewRequest("POST", "/agent/ping/"+trayId, nil)
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
+	}
 	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusNotFound, w.Code)
+	agentTestMux(h).ServeHTTP(w, req)
+	return w.Code
 }
 
-func TestAuthenticateAgent_ValidTokenAndTrayExists(t *testing.T) {
+func TestAuthenticateAgent(t *testing.T) {
+	repo := testutil.NewMockTrayRepository()
+	repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: trays.TrayStatusRunning, TokenHash: trays.HashToken("token-1")}
+	repo.Trays["tray-2"] = &trays.Tray{Id: "tray-2", Status: trays.TrayStatusRunning, TokenHash: trays.HashToken("token-2")}
+	// A row written before trays had tokens has no hash. It accepts nothing.
+	repo.Trays["no-hash"] = &trays.Tray{Id: "no-hash", Status: trays.TrayStatusRunning}
+	h := setupHandlers(repo)
+
+	tests := []struct {
+		name          string
+		trayId        string
+		authorization string
+		want          int
+	}{
+		{"own token", "tray-1", "Bearer token-1", http.StatusOK},
+		{"missing header", "tray-1", "", http.StatusUnauthorized},
+		{"token without the Bearer scheme", "tray-1", "token-1", http.StatusUnauthorized},
+		{"another scheme", "tray-1", "Basic token-1", http.StatusUnauthorized},
+		{"wrong token", "tray-1", "Bearer nope", http.StatusUnauthorized},
+		{"empty token", "tray-1", "Bearer ", http.StatusUnauthorized},
+		{"another tray's token", "tray-1", "Bearer token-2", http.StatusUnauthorized},
+		{"the stored hash is not a token", "tray-1", "Bearer " + trays.HashToken("token-1"), http.StatusUnauthorized},
+		{"tray without a hash, empty token", "no-hash", "Bearer ", http.StatusUnauthorized},
+		{"tray without a hash, any token", "no-hash", "Bearer token-1", http.StatusUnauthorized},
+		{"unknown tray", "nonexistent", "Bearer token-1", http.StatusNotFound},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, pingAs(h, tc.trayId, tc.authorization))
+		})
+	}
+}
+
+func TestAuthenticateAgent_Disabled(t *testing.T) {
+	off := false
 	config.SetForTest(t, &config.CatteryConfig{
-		Server: config.ServerConfig{AgentSecret: "test-secret-123"},
+		Server: config.ServerConfig{AgentAuth: &off},
 	})
 
 	repo := testutil.NewMockTrayRepository()
-	repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: trays.TrayStatusRunning}
+	repo.Trays["tray-1"] = &trays.Tray{Id: "tray-1", Status: trays.TrayStatusRunning, TokenHash: trays.HashToken("token-1")}
 	h := setupHandlers(repo)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
-
-	req := httptest.NewRequest("POST", "/agent/tray-1/ping", nil)
-	req.Header.Set("Authorization", "Bearer test-secret-123")
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, http.StatusOK, pingAs(h, "tray-1", ""), "no token is needed when the check is off")
+	assert.Equal(t, http.StatusOK, pingAs(h, "tray-1", "Bearer nope"), "a token is not looked at when the check is off")
+	assert.Equal(t, http.StatusNotFound, pingAs(h, "nonexistent", ""))
 }
 
-func TestAuthenticateAgent_MissingHeader(t *testing.T) {
-	config.SetForTest(t, &config.CatteryConfig{
-		Server: config.ServerConfig{AgentSecret: "test-secret-123"},
-	})
+// Every agent endpoint acts on the tray named in its URL, so none of them may
+// do anything for a caller that does not hold that tray's token: knowing a
+// tray's id must not be enough to take its runner registration, delete it or
+// re-run its workflow.
+func TestAgentEndpoints_DoNothingWithoutTheTraysToken(t *testing.T) {
+	// A preempted unregister both deletes the tray and requests a restart.
+	unregisterBody, _ := json.Marshal(messages.UnregisterRequest{Reason: messages.UnregisterReasonPreempted})
 
-	repo := testutil.NewMockTrayRepository()
-	h := setupHandlers(repo)
+	endpoints := []struct {
+		method string
+		path   string
+		body   []byte
+	}{
+		{"GET", "/agent/register/tray-1", nil},
+		{"POST", "/agent/unregister/tray-1", unregisterBody},
+		{"POST", "/agent/ping/tray-1", nil},
+		{"POST", "/agent/interrupt/tray-1", nil},
+	}
+	callers := []struct {
+		name          string
+		authorization string
+	}{
+		{"no token", ""},
+		{"another tray's token", "Bearer token-2"},
+	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
+	for _, endpoint := range endpoints {
+		for _, caller := range callers {
+			t.Run(endpoint.path+" "+caller.name, func(t *testing.T) {
+				repo := testutil.NewMockTrayRepository()
+				// Stale enough that an accepted ping would delete it, and with
+				// a workflow run an accepted interrupt would restart.
+				repo.Trays["tray-1"] = &trays.Tray{
+					Id:            "tray-1",
+					Status:        trays.TrayStatusCreating,
+					StatusChanged: time.Now().Add(-20 * time.Minute),
+					WorkflowRunId: 123,
+					GitHubOrgName: "test-org",
+					Repository:    "test-org/repo",
+					ProviderData:  map[string]string{},
+					TokenHash:     trays.HashToken("token-1"),
+				}
+				repo.Trays["tray-2"] = &trays.Tray{Id: "tray-2", TokenHash: trays.HashToken("token-2")}
+				restarterRepository := &mockRestarterRepository{}
+				h := setupHandlersWithRestarter(repo, restarterRepository)
 
-	req := httptest.NewRequest("POST", "/agent/tray-1/ping", nil)
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
+				req := httptest.NewRequest(endpoint.method, endpoint.path, bytes.NewReader(endpoint.body))
+				if caller.authorization != "" {
+					req.Header.Set("Authorization", caller.authorization)
+				}
+				w := httptest.NewRecorder()
+				agentTestMux(h).ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusUnauthorized, w.Code)
+				assert.Equal(t, http.StatusUnauthorized, w.Code)
+				require.Contains(t, repo.Trays, "tray-1", "the tray must not be deleted")
+				assert.Equal(t, trays.TrayStatusCreating, repo.Trays["tray-1"].Status, "the tray's status must not change")
+				assert.Empty(t, restarterRepository.requests, "no restart may be requested")
+			})
+		}
+	}
 }
 
-func TestAuthenticateAgent_WrongSecret(t *testing.T) {
-	config.SetForTest(t, &config.CatteryConfig{
-		Server: config.ServerConfig{AgentSecret: "test-secret-123"},
-	})
-
-	repo := testutil.NewMockTrayRepository()
-	h := setupHandlers(repo)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /agent/{id}/ping", h.AgentPing)
-
-	req := httptest.NewRequest("POST", "/agent/tray-1/ping", nil)
-	req.Header.Set("Authorization", "Bearer wrong-secret")
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusUnauthorized, w.Code)
-}
